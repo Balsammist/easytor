@@ -1,0 +1,5 @@
+#pragma once
+
+#define CAMERA_WIDTH 1920
+#define CAMERA_HEIGHT 1080
+#define CAMERA_FRAME_SIZE (CAMERA_WIDTH * CAMERA_HEIGHT * 3)

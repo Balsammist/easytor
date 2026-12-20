@@ -1,28 +1,65 @@
 /* Material 3 color roles, a dark scheme. */
-@define-color surface #141218;
-@define-color surface_container #211f26;
-@define-color surface_high #2b2930;
-@define-color on_surface #e6e1e9;
-@define-color on_surface_variant #cac4d0;
-@define-color primary #d0bcff;
-@define-color on_primary #381e72;
-@define-color outline #958e9d;
+@define-color mostik_surface #141218;
+@define-color mostik_surface_container #211f26;
+@define-color mostik_surface_high #2b2930;
+@define-color mostik_on_surface #e6e1e9;
+@define-color mostik_on_surface_variant #cac4d0;
+@define-color mostik_primary #d0bcff;
+@define-color mostik_on_primary #381e72;
+@define-color mostik_outline #958e9d;
 
 window.mostik-gui {
-    background-color: @surface;
-    color: @on_surface;
+    background-color: @mostik_surface;
+    color: @mostik_on_surface;
     font-family: "Roboto", "Noto Sans", sans-serif;
     font-size: 14px;
 }
-.mostik-gui .body { padding: 22px 24px; }
+.mostik-gui .body, .mostik-gui .page-content { padding: 16px; }
+.mostik-gui .page-content,
+.mostik-gui scrolledwindow > viewport { background-color: @mostik_surface; }
+.mostik-gui popover > contents {
+    background-color: @mostik_surface_high;
+    color: @mostik_on_surface;
+    border-radius: 12px;
+}
+.mostik-gui .import-menu { padding: 4px; }
+.mostik-gui .top-bar { padding: 8px 16px; background-color: @mostik_surface_container; }
+.mostik-gui .active-method { padding: 0 12px; color: @mostik_on_surface; }
+.mostik-gui .list-header { padding: 12px; }
+.mostik-gui .bridge-row {
+    min-height: 64px;
+    padding: 4px 12px;
+    border-top: 1px solid alpha(@mostik_outline, 0.26);
+}
+.mostik-gui .bridge-row:hover { background-color: alpha(@mostik_on_surface, 0.08); }
+.mostik-gui .bridge-row checkbutton { min-width: 40px; min-height: 40px; }
+.mostik-gui checkbutton check:checked {
+    background: @mostik_primary;
+    color: @mostik_on_primary;
+    border-color: @mostik_primary;
+}
+.mostik-gui button.tonal { background-color: #4a4458; color: #e8def8; }
+.mostik-gui button.tonal:hover { background-color: mix(#4a4458, #e8def8, 0.08); }
+.mostik-gui button.tonal:disabled {
+    color: alpha(@mostik_on_surface, 0.38);
+    background-color: alpha(@mostik_on_surface, 0.12);
+}
+.mostik-gui dropdown button:disabled, .mostik-gui entry:disabled, .mostik-gui spinbutton:disabled {
+    color: alpha(@mostik_on_surface, 0.38);
+    border-color: alpha(@mostik_on_surface, 0.12);
+}
+.mostik-gui dropdown:focus-visible, .mostik-gui checkbutton:focus-visible, .mostik-gui spinbutton:focus-visible, .mostik-gui entry:focus-visible {
+    outline: 2px solid @mostik_primary;
+    outline-offset: 2px;
+}
 .mostik-gui .headline { font-size: 28px; font-weight: 400; }
 .mostik-gui .connection {
-    background-color: @surface_container;
+    background-color: @mostik_surface_container;
     border-radius: 24px;
-    padding: 20px;
+    padding: 16px;
 }
 .mostik-gui .state { font-size: 22px; }
-.mostik-gui .endpoint { color: @on_surface_variant; font-family: monospace; }
+.mostik-gui .endpoint { color: @mostik_on_surface_variant; font-family: monospace; }
 .mostik-gui .section { font-size: 16px; font-weight: 500; }
 .mostik-gui button {
     background-image: none;
@@ -32,47 +69,99 @@ window.mostik-gui {
     border-radius: 100px;
     min-height: 40px;
     padding: 0 15px;
-    color: @primary;
+    color: @mostik_primary;
     background-color: transparent;
     font-weight: 500;
 }
-.mostik-gui button.filled { background-color: @primary; color: @on_primary; }
-.mostik-gui button.outlined { border-color: @outline; }
-.mostik-gui button:hover { background-color: alpha(@primary, 0.08); }
-.mostik-gui button:active { background-color: alpha(@primary, 0.12); }
-.mostik-gui button.filled:hover { background-color: mix(@primary, @on_primary, 0.08); }
-.mostik-gui button.filled:active { background-color: mix(@primary, @on_primary, 0.12); }
-.mostik-gui button:focus-visible { outline: 2px solid @primary; outline-offset: 3px; }
-.mostik-gui button:disabled { color: alpha(@on_surface, 0.38); }
-.mostik-gui button.outlined:disabled { border-color: alpha(@on_surface, 0.12); }
-.mostik-gui button.filled:disabled { background-color: alpha(@on_surface, 0.12); }
+.mostik-gui button.connection-toggle { min-width: 140px; }
+.mostik-gui button.filled { background-color: @mostik_primary; color: @mostik_on_primary; }
+.mostik-gui button.outlined { border-color: @mostik_outline; }
+.mostik-gui button:hover { background-color: alpha(@mostik_primary, 0.08); }
+.mostik-gui button:active { background-color: alpha(@mostik_primary, 0.12); }
+.mostik-gui button.filled:hover { background-color: mix(@mostik_primary, @mostik_on_primary, 0.08); }
+.mostik-gui button.filled:active { background-color: mix(@mostik_primary, @mostik_on_primary, 0.12); }
+.mostik-gui button:focus-visible { outline: 2px solid @mostik_primary; outline-offset: 3px; }
+.mostik-gui button:disabled { color: alpha(@mostik_on_surface, 0.38); }
+.mostik-gui button.outlined:disabled { border-color: alpha(@mostik_on_surface, 0.12); }
+.mostik-gui button.filled:disabled { background-color: alpha(@mostik_on_surface, 0.12); }
 .mostik-gui progressbar trough {
     min-height: 4px;
-    background-color: @surface_high;
+    background-color: @mostik_surface_high;
     border-radius: 100px;
     border: none;
 }
 .mostik-gui progressbar progress {
+    min-width: 2px;
     min-height: 4px;
-    background-color: @primary;
+    background-color: @mostik_primary;
     border-radius: 100px;
     border: none;
 }
-.mostik-gui .muted { color: @on_surface_variant; font-size: 13px; }
+.mostik-gui .muted { color: @mostik_on_surface_variant; font-size: 13px; }
 .mostik-gui .error { color: #ffb4ab; }
 .mostik-gui .text-panel {
-    border: 1px solid @outline;
+    border: 1px solid @mostik_outline;
     border-radius: 12px;
-    background-color: @surface_container;
+    background-color: @mostik_surface_container;
 }
 .mostik-gui .text-panel textview, .mostik-gui .text-panel text {
-    background-color: @surface_container;
-    color: @on_surface;
+    background-color: @mostik_surface_container;
+    color: @mostik_on_surface;
 }
-.mostik-gui .text-panel:focus-within { outline: 2px solid @primary; }
+.mostik-gui .text-panel:focus-within { outline: 2px solid @mostik_primary; }
 .mostik-gui .bridge-list {
-    background-color: @surface_container;
+    background-color: @mostik_surface_container;
     border-radius: 16px;
-    padding: 14px;
+    padding: 0;
 }
-.mostik-gui .bridge-rows { color: @on_surface; }
+.mostik-gui .bridge-rows { color: @mostik_on_surface; }
+.mostik-gui .bridge-status {
+    color: @mostik_on_surface_variant;
+    font-size: 13px;
+}
+.mostik-gui dropdown button, .mostik-gui entry, .mostik-gui spinbutton {
+    background: @mostik_surface_high;
+    border: 1px solid @mostik_outline;
+    border-radius: 12px;
+    color: @mostik_on_surface;
+}
+.mostik-gui spinbutton button { min-height: 32px; }
+.mostik-gui .bridge-remove { min-height: 44px; min-width: 44px; padding: 0; }
+.mostik-gui menubutton.import-trigger,
+.mostik-gui menubutton.import-trigger > button {
+    background: transparent;
+    color: @mostik_primary;
+    border-radius: 100px;
+}
+.mostik-gui menubutton.import-trigger > button:hover,
+.mostik-gui menubutton.import-trigger > button:checked {
+    background: alpha(@mostik_primary, 0.12);
+}
+.mostik-gui .import-trigger label,
+.mostik-gui .import-trigger image { color: @mostik_primary; }
+
+
+.mostik-gui switch {
+    min-width: 48px;
+    min-height: 28px;
+    background: @mostik_surface_high;
+    border: 2px solid @mostik_outline;
+    border-radius: 100px;
+    box-shadow: none;
+}
+.mostik-gui switch slider {
+    min-width: 16px;
+    min-height: 16px;
+    margin: 4px;
+    border-radius: 100px;
+    border: none;
+    background: @mostik_outline;
+    box-shadow: none;
+}
+.mostik-gui switch:checked {
+    background: @mostik_primary;
+    border-color: @mostik_primary;
+    color: @mostik_on_primary;
+}
+.mostik-gui switch:checked slider { background: @mostik_on_primary; }
+.mostik-gui switch:focus-visible { outline: 2px solid @mostik_primary; outline-offset: 3px; }

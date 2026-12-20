@@ -70,7 +70,7 @@ else:
 """)
         curl.chmod(0o700)
         process, port, state, _ = self.fixture.start_mock(["--check-interval", "1"])
-        wait_status(process, "Fetching WebTunnel bridges")
+        wait_status(process, "Fetching bridges from Tor Project")
         deadline = time.monotonic() + 4
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.1)

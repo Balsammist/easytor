@@ -1,6 +1,7 @@
 #include "bridges.h"
 #include "tor-control.h"
 #include "camera.h"
+#include "language.h"
 #include <gtk/gtk.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
@@ -14,12 +15,31 @@
 #include <unistd.h>
 
 typedef enum { IDLE, FETCH, QR, STARTING, ONLINE, STOPPING, RETRY, WAIT_NET } Phase;
-typedef enum { PICK_DEFAULT, PICK_MANUAL, PICK_AUTO, PICK_FETCH } BridgeChoice;
+typedef enum {
+    PICK_DEFAULT, PICK_MANUAL, PICK_AUTO, PICK_DIRECT, PICK_SNOWFLAKE, PICK_OBFS4, PICK_MEEK, PICK_FETCH
+} BridgeChoice;
+static const char *const mode_ids[] = {
+    "smart", "manual", "fetched", "direct", "snowflake", "obfs4", "meek", NULL
+};
+static const char *const mode_labels[] = {
+    "Automatic", "Manual bridges", "Fetched bridges", "Direct Tor", "Snowflake", "obfs4", "Meek", NULL
+};
 typedef struct {
     GtkApplication *gui;
     GtkWindow *window;
     GtkStack *pages;
-    GtkWidget *log_page, *bridge_page, *bridge_text, *pick_manual, *pick_auto, *pick_fetch;
+    GtkWidget *log_page, *bridge_page, *bridge_text, *bridge_rows, *pick_manual, *pick_auto, *pick_fetch;
+    GtkWidget *catalog_status, *settings_button, *mode_picker, *import_status, *active_method, *method_stack;
+    GKeyFile *settings, *disabled;
+    BridgeChoice mode, session_mode, current_mode;
+    gboolean saving_mode, catalog_dirty, retry_fallback;
+    guint smart_step;
+    BridgeChoice initial_mode;
+    char *settings_path, *disabled_path, *catalog_message;
+    const char *catalog_transport;
+    gboolean catalog_via_tor;
+    int port_override;
+    gboolean country_override;
     GtkAdjustment *log_scroll;
     guint log_pin, log_pin_frames;
     BridgeChoice next_choice;
@@ -28,26 +48,27 @@ typedef struct {
     gboolean control_busy, renewed, prefer_auto, resume_after_stop;
     GtkTextBuffer *log_buffer;
     GtkTextView *log_view;
-    GtkWidget *status, *details, *monitor, *progress, *toggle, *fetch, *image, *camera, *paste;
+    GtkWidget *status, *endpoint, *details, *monitor, *progress, *toggle, *fetch, *image, *camera, *paste;
     CameraScan *scan;
     GQueue log;
     GMainLoop *loop;
-    GSubprocess *tor, *helper, *probe, *probe_owner;
+    GSubprocess *tor, *helper, *catalog_fetch, *probe, *probe_owner, *qr_reader;
+    GCancellable *image_dialog;
     GDataInputStream *output;
     char *home, *prefix, *bundle, *state, *saved, *auto_saved, *config, *device, *country, *qr_file;
-    char *active_bridges, *proxy_config;
-    gboolean alternate_route, force_proxy, retry_same_bridges, verify_bridges;
+    char *active_bridges, *status_message;
+    gboolean verify_bridges;
     gint bootstrap_stall;
     gint64 bootstrap_started, bootstrap_progress;
-    int port, lock, attempt, bridge_count, check_interval, misses;
-    gboolean restarted_for_health;
+    int port, configured_port, lock, attempt, bridge_count, check_interval, misses;
+    gboolean restarted_for_health, probe_reported;
     guint health_timer;
     GNetworkMonitor *network;
     gulong network_signal;
     gboolean network_available, fetch_interrupted, want_fresh, terminating;
     char *last_ok;
     gint64 probe_started;
-    gboolean manual, refreshed, refresh_on_retry;
+    gboolean manual;
     gboolean wanted, quitting, headless, failed, autoconnect;
     gint percent;
     guint timer;
@@ -66,12 +87,21 @@ static void update_bridge_page(App *app);
 static void restart_after_probe(App *app);
 static void control_refresh(App *app, gboolean renew);
 static void pin_log(App *app);
+static gboolean start_builtin(App *app, BridgeChoice mode);
+static gboolean next_smart_mode(App *app);
+static void sync_mode_selection(App *app, BridgeChoice choice);
+static void build_window_content(App *app);
+static void settings_clicked(GtkButton *button, gpointer data);
+static void change_source(App *app, BridgeChoice choice);
+static void update_catalog_actions(App *app);
+static void update_import_actions(App *app);
+static char *enabled_bridges(App *app, gboolean manual);
 
 static void add_log(App *app, const char *scope, const char *message)
 {
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     g_autofree char *time = g_date_time_format(now, "%H:%M:%S");
-    char *line = g_strdup_printf("%s  %s  %s\n", time, scope, message);
+    char *line = g_strdup_printf("%s  %s  %s\n", time, tr(scope), tr(message));
     g_queue_push_tail(&app->log, line);
     gboolean trim = g_queue_get_length(&app->log) > 400;
     if (trim)
@@ -97,6 +127,8 @@ static void add_log(App *app, const char *scope, const char *message)
 
 static void log_tor(App *app, const char *line)
 {
+    if (g_str_has_suffix(line, "[notice] New control connection opened."))
+        return;
     static GRegex *private_values;
     if (!private_values)
         private_values = g_regex_new(
@@ -112,36 +144,71 @@ static void update_details(App *app)
 {
     if (!app->details)
         return;
-    const char *source = app->manual ? "imported manually" :
-        app->verify_bridges ? "being checked" : "fetched automatically";
-    g_autofree char *text = app->bridge_count
-        ? g_strdup_printf("Bridges: %d · %s", app->bridge_count, source)
-        : g_strdup("No bridges configured yet");
-    gtk_label_set_text(GTK_LABEL(app->details), text);
+    BridgeChoice mode = app->wanted ? app->current_mode : app->mode;
+    const char *source = app->manual ? tr("imported manually") :
+        app->verify_bridges ? tr("being checked") : tr("fetched automatically");
+    int count = app->bridge_count;
+    if (!app->wanted && (mode == PICK_MANUAL || mode == PICK_AUTO)) {
+        g_autofree char *bridges = enabled_bridges(app, mode == PICK_MANUAL);
+        count = bridges_count(bridges);
+        source = tr(mode == PICK_MANUAL ? "imported manually" : "fetched automatically");
+    }
+    g_autofree char *text = count
+        ? g_strdup_printf(tr("Bridges: %d · %s"), count, source)
+        : g_strdup(tr("No bridges configured yet"));
+    if (mode >= PICK_DIRECT && mode <= PICK_MEEK)
+        gtk_label_set_text(GTK_LABEL(app->details), tr("Manage saved bridges independently of this connection."));
+    else
+        gtk_label_set_text(GTK_LABEL(app->details), text);
 }
 
 static void set_monitor(App *app, const char *message)
 {
     if (app->monitor)
-        gtk_label_set_text(GTK_LABEL(app->monitor), message);
+        gtk_label_set_text(GTK_LABEL(app->monitor), tr(message));
+}
+
+static void update_endpoint(App *app)
+{
+    if (app->endpoint) {
+        g_autofree char *endpoint = g_strdup_printf("SOCKS5  ·  127.0.0.1:%d", app->port);
+        gtk_label_set_text(GTK_LABEL(app->endpoint), endpoint);
+    }
+}
+
+static void sync_connection_widgets(App *app)
+{
+    Phase phase = app->phase;
+    gboolean idle = phase == IDLE;
+    gtk_label_set_text(GTK_LABEL(app->status), tr(app->status_message));
+    gtk_stack_set_visible_child_name(GTK_STACK(app->method_stack), idle ? "choice" : "active");
+    gtk_label_set_text(GTK_LABEL(app->active_method), tr(mode_labels[app->current_mode]));
+    update_catalog_actions(app);
+    update_import_actions(app);
+    update_details(app);
+    update_bridge_page(app);
+    gtk_widget_set_sensitive(app->toggle, phase != STOPPING);
+    gtk_button_set_label(GTK_BUTTON(app->toggle), tr(idle ? "Connect" :
+                         phase == ONLINE ? "Disconnect" : "Cancel"));
+    gtk_widget_set_opacity(app->progress, phase == STARTING ? 1 : 0);
+    gtk_accessible_update_state(GTK_ACCESSIBLE(app->progress), GTK_ACCESSIBLE_STATE_HIDDEN,
+        phase != STARTING, -1);
 }
 
 static void display(App *app, Phase phase, const char *message)
 {
     app->phase = phase;
+    if (phase == IDLE)
+        app->port = app->configured_port;
+    update_endpoint(app);
+    g_free(app->status_message);
+    app->status_message = g_strdup(message);
     add_log(app, "Application", message);
     if (app->headless) {
-        g_print("%s\n", message);
+        g_print("%s\n", tr(message));
         return;
     }
-    gtk_label_set_text(GTK_LABEL(app->status), message);
-    const gboolean idle = phase == IDLE;
-    gtk_widget_set_sensitive(app->fetch, idle || phase == ONLINE);
-    gtk_widget_set_sensitive(app->image, idle);
-    gtk_widget_set_sensitive(app->camera, idle);
-    gtk_widget_set_sensitive(app->paste, idle);
-    update_details(app);
-    update_bridge_page(app);
+    sync_connection_widgets(app);
     if (phase == IDLE || phase == STOPPING)
         set_monitor(app, "SOCKS5 check paused");
     else if (phase == STARTING)
@@ -150,10 +217,6 @@ static void display(App *app, Phase phase, const char *message)
         set_monitor(app, "Restoring SOCKS5");
     else if (phase == WAIT_NET)
         set_monitor(app, "SOCKS5 checks paused");
-    gtk_widget_set_sensitive(app->toggle, phase != STOPPING);
-    gtk_button_set_label(GTK_BUTTON(app->toggle), idle ? "Connect" :
-                         phase == ONLINE ? "Disconnect" : "Cancel");
-    gtk_widget_set_visible(app->progress, phase == STARTING);
 }
 
 static void failure(App *app, const char *message)
@@ -184,20 +247,45 @@ static char *read_bridges(const char *path, const char *kind)
 
 static char *read_automatic(App *app)
 {
-    char *bridges = read_bridges(app->auto_saved, "automatic\n");
-    return bridges ? bridges : read_bridges(app->saved, "automatic\n");
+    if (g_file_test(app->auto_saved, G_FILE_TEST_EXISTS))
+        return read_bridges(app->auto_saved, "automatic\n");
+    return read_bridges(app->saved, "automatic\n");
+}
+
+static char *bridge_key(const char *line)
+{
+    return g_compute_checksum_for_string(G_CHECKSUM_SHA256, line, -1);
+}
+
+static gboolean bridge_enabled(App *app, const char *line, gboolean manual)
+{
+    g_autofree char *key = bridge_key(line);
+    return !g_key_file_get_boolean(app->disabled, manual ? "manual" : "fetched", key, NULL);
+}
+
+static char *enabled_bridges(App *app, gboolean manual)
+{
+    g_autofree char *saved = manual ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+    if (!saved)
+        return NULL;
+    g_auto(GStrv) lines = g_strsplit(saved, "\n", -1);
+    g_autoptr(GString) enabled = g_string_new(NULL);
+    for (guint i = 0; lines[i] && *lines[i]; i++)
+        if (bridge_enabled(app, lines[i], manual))
+            g_string_append_printf(enabled, "%s\n", lines[i]);
+    return enabled->len ? g_string_free(g_steal_pointer(&enabled), FALSE) : NULL;
 }
 
 static char *load_bridges(App *app)
 {
-    char *bridges = app->prefer_auto ? read_automatic(app) : NULL;
+    char *bridges = app->prefer_auto ? enabled_bridges(app, FALSE) : NULL;
     app->manual = FALSE;
     if (!bridges) {
-        bridges = read_bridges(app->saved, "manual\n");
+        bridges = enabled_bridges(app, TRUE);
         app->manual = bridges != NULL;
     }
     if (!bridges && !app->prefer_auto)
-        bridges = read_automatic(app);
+        bridges = enabled_bridges(app, FALSE);
     app->bridge_count = bridges_count(bridges);
     return bridges;
 }
@@ -210,34 +298,53 @@ static void remember_source(App *app)
         add_log(app, "Bridges", "Could not remember the bridge source");
 }
 
+static gboolean write_keyfile(GKeyFile *file, const char *path)
+{
+    g_autofree char *data = g_key_file_to_data(file, NULL, NULL);
+    return g_file_set_contents_full(path, data, -1,
+        G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, NULL);
+}
+
 static gboolean save_bridges(App *app, const char *bridges, gboolean manual)
 {
+    /* Preserve legacy automatic data before replacing its old shared file. */
+    if (manual && !g_file_test(app->auto_saved, G_FILE_TEST_EXISTS)) {
+        g_autofree char *legacy = read_automatic(app);
+        if (legacy && !save_bridges(app, legacy, FALSE))
+            return FALSE;
+    }
     g_autofree char *data = g_strconcat(manual ? "manual\n" : "automatic\n", bridges, NULL);
     if (!g_file_set_contents_full(manual ? app->saved : app->auto_saved, data, -1,
         G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, NULL))
         return FALSE;
-    app->manual = manual;
-    app->bridge_count = bridges_count(bridges);
-    remember_source(app);
-    update_details(app);
+    app->catalog_dirty = TRUE;
     return TRUE;
 }
 
-static gboolean can_switch_route(App *app)
+static gboolean append_bridges(App *app, const char *bridges, gboolean manual)
 {
-    return app->proxy_config && !app->force_proxy && !app->alternate_route;
+    g_autofree char *saved = manual ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+    g_autofree char *combined = bridges_merge(saved, bridges);
+    return combined && save_bridges(app, combined, manual);
 }
 
-static void switch_route(App *app)
+static gboolean import_bridges(App *app, const char *bridges)
 {
-    app->alternate_route = TRUE;
-    app->retry_same_bridges = TRUE;
-    add_log(app, "Route", "Direct connection stalled. Trying the same bridges through the local proxy");
+    if (!append_bridges(app, bridges, TRUE))
+        return FALSE;
+    g_autofree char *enabled = enabled_bridges(app, TRUE);
+    if (enabled && (app->phase == IDLE || app->phase == QR)) {
+        app->manual = TRUE;
+        app->bridge_count = bridges_count(enabled);
+        remember_source(app);
+    }
+    return TRUE;
 }
 
 static void quit_if_done(App *app)
 {
-    if (!app->quitting || app->tor || app->helper || app->scan || app->probe || app->control_busy)
+    if (!app->quitting || app->tor || app->helper || app->catalog_fetch || app->scan || app->probe || app->control_busy ||
+        app->qr_reader || app->image_dialog)
         return;
     if (app->gui)
         g_application_quit(G_APPLICATION(app->gui));
@@ -261,8 +368,12 @@ static void stop(App *app, gboolean quit)
     app->quitting |= quit;
     clear_timer(app);
     stop_health(app);
-    if (app->scan)
+    if (quit && app->scan)
         camera_scan_cancel(app->scan);
+    if (quit && app->qr_reader)
+        g_subprocess_force_exit(app->qr_reader);
+    if (quit && app->image_dialog)
+        g_cancellable_cancel(app->image_dialog);
     if (app->tor) {
         app->terminating = TRUE;
         g_subprocess_send_signal(app->tor, SIGTERM);
@@ -270,7 +381,9 @@ static void stop(App *app, gboolean quit)
     }
     if (app->helper)
         g_subprocess_force_exit(app->helper);
-    if (app->tor || app->helper || app->scan)
+    if (quit && app->catalog_fetch)
+        g_subprocess_force_exit(app->catalog_fetch);
+    if (app->tor || app->helper)
         display(app, STOPPING, "Stopping…");
     else if (!app->quitting)
         display(app, IDLE, "Disconnected");
@@ -283,19 +396,16 @@ static gboolean restart(gpointer data)
     app->timer = 0;
     if (!app->wanted || !app->network_available)
         return G_SOURCE_REMOVE;
-    if (app->retry_same_bridges && app->active_bridges) {
-        app->retry_same_bridges = FALSE;
-        start_tor(app, app->active_bridges);
-    } else if (app->want_fresh || (!app->manual && !app->refreshed && app->refresh_on_retry)) {
+    if (app->retry_fallback) {
+        app->retry_fallback = FALSE;
+        if (!next_smart_mode(app))
+            failure(app, "No automatic connection worked. Choose another method or add bridges.");
+    } else if (app->want_fresh) {
         start_fetch(app);
     } else if (app->active_bridges) {
         start_tor(app, app->active_bridges);
     } else {
-        g_autofree char *bridges = load_bridges(app);
-        if (bridges)
-            start_tor(app, bridges);
-        else
-            start_fetch(app);
+        connect_selected(app, app->session_mode);
     }
     return G_SOURCE_REMOVE;
 }
@@ -313,7 +423,7 @@ static void schedule_retry(App *app)
     }
     guint delay = MIN(1u << app->attempt, 60u);
     app->attempt = MIN(app->attempt + 1, 6);
-    g_autofree char *message = g_strdup_printf("Retrying in %u s", delay);
+    g_autofree char *message = g_strdup_printf(tr("Retrying in %u s"), delay);
     display(app, RETRY, message);
     app->timer = g_timeout_add_seconds(delay, restart, app);
 }
@@ -324,10 +434,10 @@ static void tor_exited(GObject *source, GAsyncResult *result, gpointer data)
     g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
     GSubprocess *process = G_SUBPROCESS(source);
     if (g_subprocess_get_if_exited(process)) {
-        g_autofree char *message = g_strdup_printf("Process exited with code %d", g_subprocess_get_exit_status(process));
+        g_autofree char *message = g_strdup_printf(tr("Process exited with code %d"), g_subprocess_get_exit_status(process));
         add_log(app, "Tor", message);
     } else if (g_subprocess_get_if_signaled(process)) {
-        g_autofree char *message = g_strdup_printf("Process stopped by signal %d", g_subprocess_get_term_sig(process));
+        g_autofree char *message = g_strdup_printf(tr("Process stopped by signal %d"), g_subprocess_get_term_sig(process));
         add_log(app, "Tor", message);
     }
     clear_timer(app);
@@ -348,16 +458,11 @@ static void tor_exited(GObject *source, GAsyncResult *result, gpointer data)
         display(app, IDLE, "Disconnected");
     } else {
         if (app->phase == STARTING && app->network_available) {
-            if (can_switch_route(app)) {
-                switch_route(app);
-            } else if (app->verify_bridges) {
-                add_log(app, "Bridges", "New bridges did not connect. Trying saved bridges");
-                app->verify_bridges = FALSE;
-                app->alternate_route = FALSE;
-                g_clear_pointer(&app->active_bridges, g_free);
+            if (app->session_mode == PICK_DEFAULT) {
+                app->retry_fallback = TRUE;
             } else {
-                app->alternate_route = FALSE;
-                app->refresh_on_retry = TRUE;
+                failure(app, "Could not connect with this method. Try another method or edit your bridges.");
+                return;
             }
         }
         schedule_retry(app);
@@ -368,8 +473,8 @@ static gboolean bootstrap_timeout(gpointer data)
 {
     App *app = data;
     gint64 now = g_get_monotonic_time();
-    gboolean stalled = can_switch_route(app) &&
-        now - app->bootstrap_progress >= app->bootstrap_stall * G_TIME_SPAN_SECOND;
+    gboolean stalled = app->session_mode == PICK_DEFAULT &&
+        now - app->bootstrap_progress >= MAX(45, app->bootstrap_stall) * G_TIME_SPAN_SECOND;
     if (!stalled && now - app->bootstrap_started < 90 * G_TIME_SPAN_SECOND)
         return G_SOURCE_CONTINUE;
     app->timer = 0;
@@ -408,7 +513,7 @@ static void resume_network(App *app)
     if (app->percent >= 100) {
         start_health(app);
     } else {
-        g_autofree char *message = g_strdup_printf("Connecting to Tor · %d%%", app->percent);
+        g_autofree char *message = g_strdup_printf(tr("Connecting to Tor · %d%%"), app->percent);
         display(app, STARTING, message);
         arm_bootstrap_timer(app);
     }
@@ -462,7 +567,7 @@ static void tor_line(GObject *source, GAsyncResult *result, gpointer data)
                         clear_timer(app);
                         start_health(app);
                     } else {
-                        g_autofree char *message = g_strdup_printf("Connecting to Tor · %d%%", app->percent);
+                        g_autofree char *message = g_strdup_printf(tr("Connecting to Tor · %d%%"), app->percent);
                         display(app, STARTING, message);
                     }
                 }
@@ -502,17 +607,19 @@ static void run_probe(App *app, gboolean fallback);
 static void probe_result(App *app, gboolean healthy, gboolean fallback)
 {
     if (healthy) {
-        if (app->prefer_auto == app->manual && !app->verify_bridges)
+        gboolean report = !app->probe_reported || app->misses || app->renewed || app->restarted_for_health;
+        app->probe_reported = TRUE;
+        if ((app->current_mode == PICK_MANUAL || app->current_mode == PICK_AUTO) &&
+            app->prefer_auto == app->manual)
             remember_source(app);
         app->renewed = FALSE;
-        control_refresh(app, FALSE);
+        if (!app->headless && app->bridge_page && gtk_widget_get_mapped(app->bridge_page))
+            control_refresh(app, FALSE);
         if (app->verify_bridges) {
             app->verify_bridges = FALSE;
-            add_log(app, "Bridges", save_bridges(app, app->active_bridges, FALSE)
-                    ? "Verified bridges saved" : "Could not cache working bridges");
+            add_log(app, "Bridges", "Tor confirmed the fetched bridges work");
+            update_details(app);
         }
-        app->refreshed = FALSE;
-        app->refresh_on_retry = FALSE;
         app->attempt = 0;
         app->misses = 0;
         app->restarted_for_health = FALSE;
@@ -520,18 +627,21 @@ static void probe_result(App *app, gboolean healthy, gboolean fallback)
         g_clear_pointer(&app->last_ok, g_free);
         app->last_ok = g_date_time_format(now, "%H:%M:%S");
         gint64 elapsed = (g_get_monotonic_time() - app->probe_started) / 1000;
-        g_autofree char *detail = g_strdup_printf("SOCKS5 responding · %s · %" G_GINT64_FORMAT " ms%s",
-                                                 app->last_ok, elapsed, fallback ? " · fallback check" : "");
+        g_autofree char *detail = g_strdup_printf(tr("SOCKS5 responding · %s · %" G_GINT64_FORMAT " ms%s"),
+                                                 app->last_ok, elapsed, fallback ? tr(" · fallback check") : "");
         set_monitor(app, detail);
-        add_log(app, "Health check", fallback ? "Fallback HTTPS check through SOCKS5 passed" : "Tor exit confirmed");
+        if (report)
+            add_log(app, "Health check", fallback ? "Fallback HTTPS check through SOCKS5 passed" : "Tor exit confirmed");
         return;
     }
-    if (++app->misses < 2) {
+    int threshold = app->probe_reported ? 3 : 2;
+    if (++app->misses < threshold) {
         g_autofree char *detail = app->last_ok
-            ? g_strdup_printf("SOCKS5 failed · last response at %s", app->last_ok)
-            : g_strdup("SOCKS5 did not respond · 1 of 2");
+            ? g_strdup_printf(tr("SOCKS5 failed · last response at %s"), app->last_ok)
+            : g_strdup(tr("SOCKS5 did not respond · 1 of 2"));
         set_monitor(app, detail);
-        add_log(app, "Health check", "Both HTTPS checks through SOCKS5 failed (1 of 2)");
+        if (app->misses == 1)
+            add_log(app, "Health check", "Both HTTPS checks through SOCKS5 failed");
         return;
     }
     if (app->control_busy)
@@ -549,16 +659,8 @@ static void restart_after_probe(App *app)
 {
     set_monitor(app, "SOCKS5 did not respond · reconnecting");
     add_log(app, "Health check", "Repeated checks failed. Restarting Tor");
-    if (can_switch_route(app) && (app->verify_bridges || !app->last_ok || app->restarted_for_health))
-        switch_route(app);
-    else if (app->verify_bridges) {
-        app->verify_bridges = FALSE;
-        app->alternate_route = FALSE;
-        g_clear_pointer(&app->active_bridges, g_free);
-    }
-    app->refresh_on_retry = app->restarted_for_health;
-    if (app->refresh_on_retry)
-        app->refreshed = FALSE;
+    if (app->session_mode == PICK_DEFAULT && (app->verify_bridges || app->restarted_for_health))
+        app->retry_fallback = TRUE;
     app->restarted_for_health = TRUE;
     app->misses = 0;
     stop_health(app);
@@ -660,7 +762,6 @@ static void probe_done(GObject *source, GAsyncResult *result, gpointer data)
     }
     gboolean healthy = success && (fallback ? !g_strcmp0(out, "204") : tor_confirmed(out));
     if (!healthy && !fallback && !success) {
-        add_log(app, "Health check", "Tor Check did not respond. Trying a fallback HTTPS check");
         run_probe(app, TRUE);
         return;
     }
@@ -718,27 +819,31 @@ static char *find_asset(App *app, const char *directory, const char *name)
 
 static void start_tor(App *app, const char *bridges)
 {
+    g_assert(bridges != NULL);
     g_autofree char *tor = app->bundle ? g_build_filename(app->bundle, "tor", "tor", NULL) :
                                       g_find_program_in_path("tor");
     g_autofree char *transport = app->bundle ?
         g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird", NULL) :
         find_asset(app, "lib", "lyrebird");
-    if (!tor || !g_file_test(tor, G_FILE_TEST_IS_EXECUTABLE) || !g_file_test(transport, G_FILE_TEST_IS_EXECUTABLE)) {
+    if (!tor || !g_file_test(tor, G_FILE_TEST_IS_EXECUTABLE) || (*bridges && !g_file_test(transport, G_FILE_TEST_IS_EXECUTABLE))) {
         failure(app, "Tor or Lyrebird is missing. Install the Arch package or specify a Tor Expert Bundle.");
         return;
     }
     g_autofree char *data_dir = g_build_filename(app->state, "data", NULL);
     g_autofree char *dir = tor_quote(data_dir);
-    if (strpbrk(transport, " \t#\\")) {
+    if (*bridges && strpbrk(transport, " \t#\\")) {
         failure(app, "The Lyrebird path may only contain plain path characters without spaces, # or backslashes.");
         return;
     }
     g_autoptr(GString) config = g_string_new(NULL);
     g_string_append_printf(config,
         "ClientOnly 1\nDataDirectory %s\nSocksPort 127.0.0.1:%d\n"
-        "UseBridges 1\nClientTransportPlugin webtunnel exec %s\n"
+        "UseBridges %d\n"
         "GeoIPFile \"\"\nGeoIPv6File \"\"\nLog notice stdout\n"
-        "SafeLogging 1\n__OwningControllerProcess %ld\n", dir, app->port, transport, (long)getpid());
+        "SafeLogging 1\n__OwningControllerProcess %ld\n", dir, app->port, *bridges != '\0', (long)getpid());
+    if (*bridges)
+        g_string_append_printf(config,
+            "ClientTransportPlugin webtunnel,obfs4,snowflake,meek_lite exec %s\n", transport);
     if (app->control_path) {
         g_autofree char *socket_path = tor_quote(app->control_path);
         g_autofree char *cookie_path = tor_quote(app->cookie_path);
@@ -747,17 +852,15 @@ static void start_tor(App *app, const char *bridges)
                                socket_path, cookie_path);
     }
     app->renewed = FALSE;
-    if (app->proxy_config && (app->alternate_route || app->force_proxy))
-        g_string_append(config, app->proxy_config);
+    app->probe_reported = FALSE;
     if (bridges != app->active_bridges) {
         g_free(app->active_bridges);
         app->active_bridges = g_strdup(bridges);
     }
-    add_log(app, "Route", app->alternate_route || app->force_proxy
-        ? "WebTunnel through a local proxy" : "Direct WebTunnel");
     g_auto(GStrv) lines = g_strsplit(bridges, "\n", -1);
     for (guint i = 0; lines[i] && *lines[i]; i++)
         g_string_append_printf(config, "Bridge %s\n", lines[i]);
+    app->bridge_count = bridges_count(bridges);
     if (!g_file_set_contents_full(app->config, config->str, config->len,
         G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL)) {
         failure(app, "Could not write the Tor configuration.");
@@ -765,6 +868,10 @@ static void start_tor(App *app, const char *bridges)
     }
     g_autoptr(GSubprocessLauncher) launch = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
+    const char *proxy_variables[] = { "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+        "all_proxy", "ALL_PROXY", "TOR_PT_PROXY", NULL };
+    for (guint i = 0; proxy_variables[i]; i++)
+        g_subprocess_launcher_unsetenv(launch, proxy_variables[i]);
     g_subprocess_launcher_setenv(launch, "LC_ALL", "C", TRUE);
     g_subprocess_launcher_setenv(launch, "GOMEMLIMIT", "12MiB", FALSE);
     g_subprocess_launcher_setenv(launch, "GOMAXPROCS", "2", FALSE);
@@ -808,7 +915,12 @@ static void helper_done(GObject *source, GAsyncResult *result, gpointer data)
         return;
     }
     if (cancelled) {
-        display(app, IDLE, "Disconnected");
+        if (app->resume_after_stop) {
+            app->resume_after_stop = FALSE;
+            connect_selected(app, app->next_choice);
+        } else {
+            display(app, IDLE, "Disconnected");
+        }
         return;
     }
     if (interrupted) {
@@ -817,33 +929,48 @@ static void helper_done(GObject *source, GAsyncResult *result, gpointer data)
     }
     g_autofree char *bridges = success ?
         (fetching ? bridges_from_moat(out) : bridges_parse(out)) : NULL;
-    if (!bridges) {
-        if (fetching) {
-            g_autofree char *cached = load_bridges(app);
-            if (cached) {
-                add_log(app, "Bridges", "The bridge distributor did not respond. Trying saved bridges");
-                app->verify_bridges = FALSE;
-                start_tor(app, cached);
+    if (fetching) {
+        if (!bridges || !append_bridges(app, bridges, FALSE)) {
+            add_log(app, "Bridges", "Could not fetch and save bridges");
+            if (app->session_mode == PICK_DEFAULT && next_smart_mode(app))
                 return;
-            }
-        }
-        if (fetching) {
-            add_log(app, "Bridges", "The bridge distributor did not respond");
-            schedule_retry(app);
+            failure(app, "Could not fetch and save bridges");
             return;
         }
-        failure(app, status == 2 ? "Could not open the image." :
-                 "No WebTunnel bridge QR code was found in the image.");
-        return;
-    }
-    if (fetching) {
         app->manual = FALSE;
-        app->bridge_count = bridges_count(bridges);
+        app->current_mode = PICK_AUTO;
         app->verify_bridges = TRUE;
         add_log(app, "Bridges", "New bridges received. Checking the connection");
-    } else if (!save_bridges(app, bridges, TRUE)) {
-        failure(app, "Could not save bridges.");
-        return;
+        g_auto(GStrv) received = g_strsplit(bridges, "\n", -1);
+        g_autoptr(GString) selected = g_string_new(NULL);
+        for (guint i = 0; received[i] && *received[i]; i++)
+            if (bridge_enabled(app, received[i], FALSE))
+                g_string_append_printf(selected, "%s\n", received[i]);
+        g_free(bridges);
+        bridges = selected->len ? g_string_free(g_steal_pointer(&selected), FALSE) : NULL;
+        if (!bridges) {
+            if (app->session_mode == PICK_DEFAULT && next_smart_mode(app))
+                return;
+            failure(app, "All bridges in this list are disabled.");
+            return;
+        }
+    } else {
+        if (!bridges) {
+            failure(app, status == 2 ? "Could not open the image." :
+                     "No supported Tor bridge QR code was found in the image.");
+            return;
+        }
+        if (!import_bridges(app, bridges)) {
+            failure(app, "Could not save bridges.");
+            return;
+        }
+        g_clear_pointer(&bridges, g_free);
+        bridges = enabled_bridges(app, TRUE);
+        app->current_mode = PICK_MANUAL;
+        if (!bridges && app->wanted) {
+            failure(app, "All bridges in this list are disabled.");
+            return;
+        }
     }
     if (app->wanted && app->network_available)
         start_tor(app, bridges);
@@ -868,24 +995,154 @@ static void run_helper(App *app, const char *const *args, Phase phase, const cha
     g_subprocess_communicate_utf8_async(app->helper, NULL, NULL, helper_done, app);
 }
 
+static GSubprocess *fetch_process(App *app, const char *transport, gboolean via_tor)
+{
+    g_autofree char *body = g_strdup_printf("{\"country\":\"%s\",\"transports\":[%s]}",
+        app->country, transport);
+    if (!via_tor) {
+        g_autofree char *helper = find_asset(app, "lib", "mostik-moat");
+        g_autofree char *lyrebird = app->bundle ?
+            g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird", NULL) :
+            find_asset(app, "lib", "lyrebird");
+        return g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+            NULL, helper, body, lyrebird, app->state, NULL);
+    }
+    g_autofree char *proxy = g_strdup_printf("socks5h://127.0.0.1:%d", app->port);
+    const char *args[] = { "curl", "-q", "--fail", "--silent", "--max-time", "12",
+        "--max-filesize", "32768", "--proto", "=https", "--header", "Content-Type: application/json",
+        "--noproxy", "", "--proxy", proxy, "--data-binary", body,
+        "https://bridges.torproject.org/moat/circumvention/settings", NULL };
+    return g_subprocess_newv(args, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+}
+
 static void start_fetch(App *app)
 {
     app->want_fresh = FALSE;
-    app->refreshed = TRUE;
-    app->alternate_route = FALSE;
-    app->retry_same_bridges = FALSE;
-    g_autofree char *body = g_strdup_printf("{\"country\":\"%s\",\"transports\":[\"webtunnel\"]}", app->country);
-    const char *args[] = { "curl", "-q", "--fail", "--silent", "--max-time", "15",
-        "--max-filesize", "32768", "--proto", "=https", "--header", "Content-Type: application/json",
-        "--data-binary", body, "https://bridges.torproject.org/moat/circumvention/settings", NULL };
-    run_helper(app, args, FETCH, "Fetching WebTunnel bridges…");
+    app->helper = fetch_process(app, "\"webtunnel\",\"obfs4\",\"snowflake\",\"meek\"", FALSE);
+    if (!app->helper) {
+        if (app->session_mode == PICK_DEFAULT && next_smart_mode(app))
+            return;
+        failure(app, "Could not start the helper.");
+        return;
+    }
+    display(app, FETCH, "Fetching bridges from Tor Project…");
+    g_subprocess_communicate_utf8_async(app->helper, NULL, NULL, helper_done, app);
+}
+
+static void catalog_notice(App *app, const char *message)
+{
+    g_free(app->catalog_message);
+    app->catalog_message = g_strdup(message);
+    if (app->phase == IDLE) {
+        g_autofree char *selected = load_bridges(app);
+        update_details(app);
+    }
+    update_catalog_actions(app);
+    update_bridge_page(app);
+}
+
+static void catalog_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    App *app = data;
+    g_autofree char *out = NULL;
+    gboolean success = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &out, NULL, NULL)
+                       && g_subprocess_get_successful(G_SUBPROCESS(source));
+    g_clear_object(&app->catalog_fetch);
+    if (app->quitting) {
+        quit_if_done(app);
+        return;
+    }
+    g_autofree char *incoming = success ? bridges_from_moat(out) : NULL;
+    if (!incoming && !app->catalog_via_tor && app->phase == ONLINE && app->tor) {
+        app->catalog_via_tor = TRUE;
+        app->catalog_fetch = fetch_process(app, app->catalog_transport, TRUE);
+        if (app->catalog_fetch) {
+            g_subprocess_communicate_utf8_async(app->catalog_fetch, NULL, NULL, catalog_done, app);
+            return;
+        }
+    }
+    g_autofree char *previous = read_automatic(app);
+    g_autofree char *merged = incoming ? bridges_merge(previous, incoming) : NULL;
+    int new_count = bridges_count(merged) - bridges_count(previous);
+    if (!success)
+        catalog_notice(app, "Could not reach Tor Project. Try Telegram or import bridge lines.");
+    else if (!incoming)
+        catalog_notice(app, "Tor Project did not return usable bridges. Try another transport or import bridge lines.");
+    else if (!merged || (new_count && !save_bridges(app, merged, FALSE)))
+        catalog_notice(app, "Could not save bridges. Check storage or remove unused bridges.");
+    else if (!new_count)
+        catalog_notice(app, "Tor Project returned bridges already in your list.");
+    else
+        catalog_notice(app, "New bridges added. Choose fetched bridges to use them.");
+}
+
+static gboolean can_import(App *app)
+{
+    return !app->quitting && app->phase != STOPPING && !app->scan && !app->qr_reader &&
+           !app->image_dialog;
+}
+
+static void update_import_actions(App *app)
+{
+    if (!app->image)
+        return;
+    gboolean available = can_import(app);
+    gtk_widget_set_sensitive(app->image, available);
+    gtk_widget_set_sensitive(app->camera, available);
+    gtk_widget_set_sensitive(app->paste, available);
+}
+
+static void import_notice(App *app, const char *message)
+{
+    add_log(app, "Bridges", message);
+    if (app->import_status)
+        gtk_label_set_text(GTK_LABEL(app->import_status), tr(message));
+}
+
+static void qr_finished(GObject *source, GAsyncResult *result, gpointer data)
+{
+    App *app = data;
+    g_autofree char *out = NULL;
+    gboolean read = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &out, NULL, NULL);
+    int status = read && g_subprocess_get_if_exited(G_SUBPROCESS(source)) ?
+                 g_subprocess_get_exit_status(G_SUBPROCESS(source)) : 2;
+    g_clear_object(&app->qr_reader);
+    if (app->quitting) {
+        quit_if_done(app);
+        return;
+    }
+    update_import_actions(app);
+    g_autofree char *bridges = status == 0 ? bridges_parse(out) : NULL;
+    if (!bridges) {
+        import_notice(app, status == 2 ? "Could not open the image." :
+            "No supported Tor bridge QR code was found in the image.");
+        return;
+    }
+    import_notice(app, import_bridges(app, bridges) ? "Bridges imported from QR code" :
+        "Could not save bridges.");
+    update_details(app);
+    update_bridge_page(app);
 }
 
 static void start_qr(App *app, const char *target)
 {
     g_autofree char *helper = find_asset(app, "lib", "mostik-qr");
     const char *args[] = { helper, "image", target, NULL };
-    run_helper(app, args, QR, "Reading QR code from image…");
+    if (app->headless) {
+        run_helper(app, args, QR, "Reading QR code from image…");
+        return;
+    }
+    if (!can_import(app))
+        return;
+    app->qr_reader = g_subprocess_newv(args, G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+        G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+    if (!app->qr_reader) {
+        import_notice(app, "Could not start the helper.");
+        return;
+    }
+    import_notice(app, "Reading QR code from image…");
+    update_import_actions(app);
+    g_subprocess_communicate_utf8_async(app->qr_reader, NULL, NULL, qr_finished, app);
 }
 
 static gboolean port_available(App *app)
@@ -896,40 +1153,102 @@ static gboolean port_available(App *app)
     g_autoptr(GSocketAddress) address = g_inet_socket_address_new(loopback, app->port);
     if (socket && g_socket_bind(socket, address, TRUE, NULL))
         return TRUE;
-    g_autofree char *message = g_strdup_printf("Port 127.0.0.1:%d is unavailable. Choose a different port.", app->port);
+    g_autofree char *message = g_strdup_printf(tr("Port 127.0.0.1:%d is unavailable. Choose a different port."), app->port);
     failure(app, message);
+    return FALSE;
+}
+
+static gboolean start_builtin(App *app, BridgeChoice mode)
+{
+    g_autofree char *bridges = NULL;
+    if (mode == PICK_DIRECT) {
+        bridges = g_strdup("");
+    } else {
+        g_autofree char *path = app->bundle ?
+            g_build_filename(app->bundle, "tor", "pluggable_transports", "pt_config.json", NULL) :
+            find_asset(app, "share", "pt_config.json");
+        g_autofree char *json = NULL;
+        if (g_file_get_contents(path, &json, NULL, NULL))
+            bridges = bridges_builtin(json, mode_ids[mode]);
+    }
+    if (!bridges)
+        return FALSE;
+    app->current_mode = mode;
+    app->verify_bridges = FALSE;
+    if (app->network_available) {
+        start_tor(app, bridges);
+    } else {
+        app->active_bridges = g_steal_pointer(&bridges);
+        wait_for_network(app);
+    }
+    return TRUE;
+}
+
+static gboolean next_smart_mode(App *app)
+{
+    app->verify_bridges = FALSE;
+    const BridgeChoice methods[] = { PICK_MANUAL, PICK_AUTO, PICK_FETCH, PICK_SNOWFLAKE, PICK_OBFS4, PICK_MEEK };
+    while (app->smart_step < G_N_ELEMENTS(methods)) {
+        BridgeChoice method = methods[app->smart_step++];
+        if (method == PICK_MANUAL || method == PICK_AUTO) {
+            if (app->initial_mode == method)
+                continue;
+            g_autofree char *bridges = enabled_bridges(app, method == PICK_MANUAL);
+            if (!bridges)
+                continue;
+            app->manual = method == PICK_MANUAL;
+            app->current_mode = method;
+            start_tor(app, bridges);
+        } else if (method == PICK_FETCH) {
+            start_fetch(app);
+        } else if (!start_builtin(app, method)) {
+            continue;
+        }
+        return TRUE;
+    }
     return FALSE;
 }
 
 static void connect_selected(App *app, BridgeChoice choice)
 {
+    if (!app->wanted)
+        app->port = app->configured_port;
+    update_endpoint(app);
     if (!port_available(app))
         return;
+    app->session_mode = choice;
+    app->current_mode = choice;
     app->attempt = 0;
     app->misses = 0;
+    app->smart_step = 0;
     g_clear_pointer(&app->last_ok, g_free);
-    app->refresh_on_retry = FALSE;
     app->restarted_for_health = FALSE;
     app->wanted = TRUE;
-    app->refreshed = FALSE;
     app->want_fresh = choice == PICK_FETCH;
-    app->alternate_route = FALSE;
-    app->retry_same_bridges = FALSE;
+    app->retry_fallback = FALSE;
     app->verify_bridges = FALSE;
     g_clear_pointer(&app->active_bridges, g_free);
-
+    if (choice >= PICK_DIRECT && choice <= PICK_MEEK) {
+        if (!start_builtin(app, choice))
+            failure(app, "Built-in bridge settings are missing. Reinstall Mostik or update the Tor Expert Bundle.");
+        return;
+    }
     g_autofree char *bridges = NULL;
     if (choice == PICK_MANUAL || choice == PICK_AUTO) {
         app->manual = choice == PICK_MANUAL;
-        bridges = app->manual ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+        bridges = enabled_bridges(app, app->manual);
         if (!bridges) {
-            failure(app, "There are no saved bridges for this source.");
+            failure(app, "This list has no enabled bridges.");
             return;
         }
-        app->bridge_count = bridges_count(bridges);
     } else if (choice == PICK_DEFAULT) {
         bridges = load_bridges(app);
+        if (bridges)
+            app->current_mode = app->manual ? PICK_MANUAL : PICK_AUTO;
+        else
+            app->smart_step = 3;
     }
+    app->initial_mode = app->current_mode;
     if (!app->network_available) {
         app->active_bridges = g_steal_pointer(&bridges);
         wait_for_network(app);
@@ -942,11 +1261,14 @@ static void connect_selected(App *app, BridgeChoice choice)
 
 static void change_source(App *app, BridgeChoice choice)
 {
-    if (app->phase == ONLINE) {
+    if (app->phase == STOPPING || app->phase == QR)
+        return;
+    if (app->tor || app->helper) {
         app->resume_after_stop = TRUE;
         app->next_choice = choice;
         stop(app, FALSE);
-    } else if (app->phase == IDLE) {
+    } else {
+        clear_timer(app);
         connect_selected(app, choice);
     }
 }
@@ -956,15 +1278,23 @@ static void toggle(GtkButton *button, gpointer data)
     (void)button;
     App *app = data;
     if (app->phase == IDLE)
-        connect_selected(app, PICK_DEFAULT);
+        connect_selected(app, app->mode);
     else
         stop(app, FALSE);
 }
 
 static void fetch_clicked(GtkButton *button, gpointer data)
 {
-    (void)button;
-    change_source(data, PICK_FETCH);
+    App *app = data;
+    if (app->catalog_fetch || app->helper || app->quitting)
+        return;
+    const char *transport = g_object_get_data(G_OBJECT(button), "transport");
+    app->catalog_transport = transport ? transport : "\"webtunnel\"";
+    app->catalog_via_tor = FALSE;
+    app->catalog_fetch = fetch_process(app, app->catalog_transport, app->catalog_via_tor);
+    catalog_notice(app, app->catalog_fetch ? "Fetching bridges from Tor Project…" : "Could not start the helper.");
+    if (app->catalog_fetch)
+        g_subprocess_communicate_utf8_async(app->catalog_fetch, NULL, NULL, catalog_done, app);
 }
 
 static void camera_finished(gpointer data, const char *raw, gboolean cancelled, int status)
@@ -975,55 +1305,65 @@ static void camera_finished(gpointer data, const char *raw, gboolean cancelled, 
         quit_if_done(app);
         return;
     }
+    update_import_actions(app);
     if (cancelled) {
-        display(app, IDLE, "Scan cancelled");
+        import_notice(app, "Scan cancelled");
         return;
     }
     g_autofree char *bridges = bridges_parse(raw);
     if (!bridges) {
-        failure(app, status == 2 ? "Camera unavailable. Check the device and permissions." :
-                                   "No WebTunnel bridge QR code was found in the camera feed.");
+        import_notice(app, status == 2 ? "Camera unavailable. Check the device and permissions." :
+            "No supported Tor bridge QR code was found in the camera feed.");
         return;
     }
-    if (!save_bridges(app, bridges, TRUE)) {
-        failure(app, "Could not save bridges.");
-        return;
-    }
-    display(app, IDLE, "Bridges imported from QR code");
+    import_notice(app, import_bridges(app, bridges) ? "Bridges imported from QR code" :
+        "Could not save bridges.");
+    update_details(app);
+    update_bridge_page(app);
 }
 
 static void camera_clicked(GtkButton *button, gpointer data)
 {
     (void)button;
     App *app = data;
+    if (!can_import(app))
+        return;
     g_autofree char *helper = find_asset(app, "lib", "mostik-qr");
     app->scan = camera_scan_start(app->window, helper, app->device, camera_finished, app);
-    if (app->scan)
-        display(app, QR, "Scanning QR code from camera…");
-    else
-        failure(app, "Could not start the camera.");
+    import_notice(app, app->scan ? "Scanning QR code from camera…" : "Could not start the camera.");
+    update_import_actions(app);
 }
 
 static void image_selected(GObject *source, GAsyncResult *result, gpointer data)
 {
     App *app = data;
     g_autoptr(GFile) file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), result, NULL);
-    if (!file || app->phase != IDLE || app->quitting)
+    g_clear_object(&app->image_dialog);
+    if (app->quitting) {
+        quit_if_done(app);
+        return;
+    }
+    update_import_actions(app);
+    if (!file)
         return;
     g_autofree char *path = g_file_get_path(file);
     if (path)
         start_qr(app, path);
     else
-        failure(app, "Select a local image file.");
+        import_notice(app, "Select a local image file.");
 }
 
 static void image_clicked(GtkButton *button, gpointer data)
 {
     (void)button;
     App *app = data;
+    if (!can_import(app))
+        return;
     g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
-    gtk_file_dialog_set_title(dialog, "Image with a QR code");
-    gtk_file_dialog_open(dialog, app->window, NULL, image_selected, app);
+    gtk_file_dialog_set_title(dialog, tr("Image with a QR code"));
+    app->image_dialog = g_cancellable_new();
+    update_import_actions(app);
+    gtk_file_dialog_open(dialog, app->window, app->image_dialog, image_selected, app);
 }
 
 static gboolean close_window(GtkWindow *window, gpointer data)
@@ -1039,22 +1379,26 @@ static gboolean signal_exit(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
-static GtkWidget *button(const char *label, const char *style, GtkBox *box,
+static GtkWidget *button(const char *label, const char *style, gpointer parent,
                          GCallback clicked, App *app)
 {
-    GtkWidget *result = gtk_button_new_with_label(label);
+    GtkWidget *result = gtk_button_new_with_label(tr(label));
     gtk_widget_add_css_class(result, style);
-    gtk_widget_set_hexpand(result, TRUE);
-    gtk_box_append(box, result);
-    g_signal_connect(result, "clicked", clicked, app);
+    if (GTK_IS_FLOW_BOX(parent))
+        gtk_flow_box_append(GTK_FLOW_BOX(parent), result);
+    else
+        gtk_box_append(GTK_BOX(parent), result);
+    if (clicked)
+        g_signal_connect(result, "clicked", clicked, app);
     return result;
 }
 
 static GtkWidget *label(GtkBox *parent, const char *text, const char *style)
 {
-    GtkWidget *widget = gtk_label_new(text);
+    GtkWidget *widget = gtk_label_new(tr(text));
     gtk_label_set_xalign(GTK_LABEL(widget), 0);
     gtk_label_set_wrap(GTK_LABEL(widget), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(widget), PANGO_WRAP_WORD_CHAR);
     gtk_widget_add_css_class(widget, style);
     gtk_box_append(parent, widget);
     return widget;
@@ -1066,19 +1410,33 @@ static void save_pasted(GtkButton *button, gpointer data)
     GtkWindow *window = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(button)));
     GtkTextBuffer *buffer = g_object_get_data(G_OBJECT(window), "bridges-buffer");
     GtkLabel *status = g_object_get_data(G_OBJECT(window), "validation-label");
+    int edit = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(window), "edit-source"));
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);
     g_autofree char *text = gtk_text_buffer_get_text(buffer, &start, &end, FALSE);
-    g_autofree char *bridges = bridges_parse(text);
+    gboolean clear = !*g_strstrip(text) && edit;
+    g_autofree char *bridges = clear ? g_strdup("") : bridges_parse(text);
     if (!bridges) {
-        gtk_label_set_text(status, "Check the WebTunnel bridge lines. Paste one bridge per line.");
+        gtk_label_set_text(status, tr("Enter valid Tor bridge lines, one per line."));
         return;
     }
-    if (app->phase != IDLE || !save_bridges(app, bridges, TRUE)) {
-        gtk_label_set_text(status, "Could not save bridges.");
+    if (edit) {
+        g_autofree char *current = edit == 1 ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+        const char *original = g_object_get_data(G_OBJECT(window), "original-list");
+        if (g_strcmp0(current, original)) {
+            gtk_label_set_text(status, tr("The list changed. Reopen the editor to see the latest bridges."));
+            return;
+        }
+    }
+    if ((edit && !save_bridges(app, bridges, edit == 1)) || (!edit && !import_bridges(app, bridges))) {
+        gtk_label_set_text(status, tr("Could not save bridges. Check storage or remove unused bridges."));
         return;
     }
-    display(app, IDLE, "Pasted bridges saved");
+    if (app->phase == IDLE) {
+        g_autofree char *selected = load_bridges(app);
+        display(app, IDLE, "Bridge list saved");
+    }
+    catalog_notice(app, "Bridge list saved. Reconnect to use the changes.");
     gtk_window_destroy(window);
 }
 
@@ -1113,28 +1471,38 @@ static GtkTextView *text_panel(GtkBox *parent, gboolean editable)
 
 static void paste_clicked(GtkButton *trigger, gpointer data)
 {
-    (void)trigger;
     App *app = data;
+    int edit = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(trigger), "edit-source"));
+    const char *title = tr(edit == 1 ? "Edit manual bridges" : edit == 2 ? "Edit fetched bridges" : "Add bridges");
     GtkWindow *window = GTK_WINDOW(gtk_window_new());
-    gtk_window_set_title(window, "Paste bridges · Mostik");
-    gtk_window_set_default_size(window, 540, 330);
+    gtk_window_set_title(window, title);
+    gtk_window_set_default_size(window, 580, 360);
     gtk_window_set_transient_for(window, app->window);
     gtk_window_set_destroy_with_parent(window, TRUE);
     gtk_window_set_modal(window, TRUE);
     GtkBox *body = dialog_body(window);
-    label(body, "Paste bridges", "state");
-    label(body, "One WebTunnel bridge per line.", "muted");
+    label(body, title, "state");
+    label(body, edit ? "Edit or remove any line. An empty list clears this source." :
+        "Paste bridge lines from Tor Project or another trusted source.", "muted");
     GtkTextView *view = text_panel(body, TRUE);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
+    if (edit) {
+        g_autofree char *saved = edit == 1 ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+        gtk_text_buffer_set_text(buffer, saved ? saved : "", -1);
+        g_object_set_data_full(G_OBJECT(window), "original-list", g_steal_pointer(&saved), g_free);
+        GtkTextIter start;
+        gtk_text_buffer_get_start_iter(buffer, &start);
+        gtk_text_buffer_place_cursor(buffer, &start);
+    }
     GtkWidget *validation = label(body, "", "error");
-    g_object_set_data(G_OBJECT(window), "bridges-buffer", gtk_text_view_get_buffer(view));
+    g_object_set_data(G_OBJECT(window), "bridges-buffer", buffer);
     g_object_set_data(G_OBJECT(window), "validation-label", validation);
+    g_object_set_data(G_OBJECT(window), "edit-source", GINT_TO_POINTER(edit));
     GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
     gtk_box_append(body, GTK_WIDGET(actions));
-    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
-    gtk_widget_add_css_class(cancel, "text-action");
-    gtk_box_append(actions, cancel);
+    GtkWidget *cancel = button("Cancel", "text-action", actions, NULL, app);
     g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_destroy), window);
-    button("Save bridges", "filled", actions, G_CALLBACK(save_pasted), app);
+    button(edit ? "Save bridges" : "Add to manual list", "filled", actions, G_CALLBACK(save_pasted), app);
     gtk_window_set_focus(window, GTK_WIDGET(view));
     gtk_window_present(window);
 }
@@ -1160,6 +1528,19 @@ static void pin_log(App *app)
         app->log_pin_frames = 0;
         app->log_pin = gtk_widget_add_tick_callback(GTK_WIDGET(app->log_view), pin_log_frame, app, NULL);
     }
+}
+
+static GtkBox *scroll_page(GtkBox *page)
+{
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(scroll, TRUE);
+    gtk_box_append(page, scroll);
+    GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 16));
+    gtk_widget_add_css_class(GTK_WIDGET(body), "page-content");
+    gtk_widget_set_valign(GTK_WIDGET(body), GTK_ALIGN_START);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(body));
+    return body;
 }
 
 static void log_to_end(GtkButton *trigger, gpointer data)
@@ -1197,11 +1578,10 @@ static void logs_clicked(GtkButton *trigger, gpointer data)
         gtk_widget_add_css_class(app->log_page, "body");
         GtkBox *header = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
         gtk_box_append(body, GTK_WIDGET(header));
-        GtkWidget *back = button("Back", "outlined", header, G_CALLBACK(close_logs), app);
+        GtkWidget *back = button("Back", "text-action", header, G_CALLBACK(close_logs), app);
         gtk_widget_set_hexpand(back, FALSE);
         GtkWidget *title = label(header, "Connection log", "state");
         gtk_widget_set_hexpand(title, TRUE);
-        label(body, "Tor, WebTunnel and SOCKS5 checks · last 400 entries", "muted");
         app->log_view = text_panel(body, FALSE);
         app->log_buffer = gtk_text_view_get_buffer(app->log_view);
         app->log_scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(app->log_view));
@@ -1215,7 +1595,8 @@ static void logs_clicked(GtkButton *trigger, gpointer data)
         gtk_text_buffer_create_mark(app->log_buffer, "tail", &tail, FALSE);
         GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
         gtk_box_append(body, GTK_WIDGET(actions));
-        button("Jump to latest", "outlined", actions, G_CALLBACK(log_to_end), app);
+        gtk_widget_set_halign(GTK_WIDGET(actions), GTK_ALIGN_END);
+        button("Jump to latest", "text-action", actions, G_CALLBACK(log_to_end), app);
         button("Copy", "filled", actions, G_CALLBACK(log_copy), app);
         gtk_stack_add_named(app->pages, app->log_page, "log");
     }
@@ -1223,25 +1604,182 @@ static void logs_clicked(GtkButton *trigger, gpointer data)
     log_to_end(trigger, app);
 }
 
-static void append_bridge_list(App *app, GString *text, const char *title, const char *bridges)
+typedef struct {
+    char *line;
+    GtkLabel *status;
+    GtkCheckButton *check;
+    gboolean manual;
+    gulong handler;
+} BridgeRow;
+
+static void bridge_row_free(gpointer data)
 {
-    g_string_append_printf(text, "%s\n", title);
+    BridgeRow *row = data;
+    g_free(row->line);
+    g_free(row);
+}
+
+static void bridge_toggled(GtkCheckButton *check, gpointer data)
+{
+    App *app = data;
+    BridgeRow *row = g_object_get_data(G_OBJECT(check), "bridge-row");
+    g_autofree char *key = bridge_key(row->line);
+    const char *group = row->manual ? "manual" : "fetched";
+    gboolean enabled = gtk_check_button_get_active(check);
+    if (enabled)
+        g_key_file_remove_key(app->disabled, group, key, NULL);
+    else
+        g_key_file_set_boolean(app->disabled, group, key, TRUE);
+    if (write_keyfile(app->disabled, app->disabled_path)) {
+        catalog_notice(app, "Bridge list saved. Reconnect to use the changes.");
+        return;
+    }
+    if (enabled)
+        g_key_file_set_boolean(app->disabled, group, key, TRUE);
+    else
+        g_key_file_remove_key(app->disabled, group, key, NULL);
+    g_signal_handler_block(check, row->handler);
+    gtk_check_button_set_active(check, !enabled);
+    g_signal_handler_unblock(check, row->handler);
+    catalog_notice(app, "Could not save bridges.");
+}
+
+static void remove_bridge(GtkButton *button, gpointer data)
+{
+    App *app = data;
+    BridgeRow *row = g_object_get_data(G_OBJECT(button), "bridge-row");
+    g_autofree char *saved = row->manual ? read_bridges(app->saved, "manual\n") : read_automatic(app);
+    if (!saved)
+        return;
+    g_auto(GStrv) lines = g_strsplit(saved, "\n", -1);
+    g_autoptr(GString) remaining = g_string_new(NULL);
+    for (guint i = 0; lines[i] && *lines[i]; i++)
+        if (strcmp(lines[i], row->line))
+            g_string_append_printf(remaining, "%s\n", lines[i]);
+    if (save_bridges(app, remaining->str, row->manual))
+        catalog_notice(app, "Bridge removed. Reconnect to use the changes.");
+    else
+        catalog_notice(app, "Could not save bridges.");
+}
+
+static void pick_source_clicked(GtkButton *button, gpointer data);
+
+static void append_bridge_rows(App *app, GtkBox *list, const char *title, const char *bridges, gboolean manual)
+{
+    GtkBox *header = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 4));
+    gtk_widget_add_css_class(GTK_WIDGET(header), "list-header");
+    gtk_box_append(list, GTK_WIDGET(header));
+    label(header, title, "section");
+    GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4));
+    gtk_box_append(header, GTK_WIDGET(actions));
+    GtkWidget *use = button(manual ? "Use manual bridges" : "Use fetched bridges", "tonal",
+        actions, G_CALLBACK(pick_source_clicked), app);
+    g_object_set_data(G_OBJECT(use), "bridge-choice", GINT_TO_POINTER(manual ? PICK_MANUAL : PICK_AUTO));
+    GtkWidget *edit = button(manual ? "Edit manual list" : "Edit fetched list", "text-action",
+        actions, G_CALLBACK(paste_clicked), app);
+    g_object_set_data(G_OBJECT(edit), "edit-source", GINT_TO_POINTER(manual ? 1 : 2));
+    if (manual)
+        app->pick_manual = use;
+    else
+        app->pick_auto = use;
     if (!bridges) {
-        g_string_append(text, "No saved bridges\n\n");
+        label(header, "No saved bridges", "muted");
         return;
     }
     g_auto(GStrv) lines = g_strsplit(bridges, "\n", -1);
     for (guint i = 0; lines[i] && *lines[i]; i++) {
-        g_auto(GStrv) fields = g_strsplit(lines[i], " ", 5);
-        if (!fields[0] || !fields[1] || !fields[2] || !fields[3])
+        g_auto(GStrv) fields = g_strsplit(lines[i], " ", 4);
+        const char *address = fields[1];
+        const char *transport = fields[0];
+        if (!fields[2]) {
+            address = fields[0];
+            transport = tr("Plain Tor bridge");
+        } else if (g_str_has_prefix(fields[3] ? fields[3] : "", "url=")) {
+            g_autofree char *url = g_strdup(fields[3] + 4);
+            char *space = strchr(url, ' ');
+            if (space)
+                *space = '\0';
+            g_autoptr(GUri) uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+            if (uri && g_uri_get_host(uri)) {
+                g_free(fields[1]);
+                fields[1] = g_strdup(g_uri_get_host(uri));
+                address = fields[1];
+            }
+        }
+        g_autofree char *name = g_strdup_printf("%s · %s", transport, address);
+        GtkBox *item = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+        gtk_widget_add_css_class(GTK_WIDGET(item), "bridge-row");
+        gtk_box_append(list, GTK_WIDGET(item));
+        GtkWidget *check = gtk_check_button_new();
+        gtk_widget_set_valign(check, GTK_ALIGN_CENTER);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(check), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(check), bridge_enabled(app, lines[i], manual));
+        gtk_box_append(item, check);
+        GtkBox *text = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 2));
+        gtk_widget_set_hexpand(GTK_WIDGET(text), TRUE);
+        gtk_widget_set_valign(GTK_WIDGET(text), GTK_ALIGN_CENTER);
+        gtk_box_append(item, GTK_WIDGET(text));
+        GtkWidget *caption = label(text, name, "bridge-name");
+        gtk_label_set_text(GTK_LABEL(caption), name);
+        gtk_label_set_wrap_mode(GTK_LABEL(caption), PANGO_WRAP_WORD_CHAR);
+        BridgeRow *row = g_new0(BridgeRow, 1);
+        row->line = g_strdup(lines[i]);
+        row->manual = manual;
+        row->check = GTK_CHECK_BUTTON(check);
+        row->status = GTK_LABEL(label(text, "", "bridge-status"));
+        g_object_set_data_full(G_OBJECT(item), "bridge-row", row, bridge_row_free);
+        g_object_set_data(G_OBJECT(check), "bridge-row", row);
+        row->handler = g_signal_connect(check, "toggled", G_CALLBACK(bridge_toggled), app);
+        GtkWidget *remove = gtk_button_new_from_icon_name("edit-delete-symbolic");
+        g_autofree char *remove_label = g_strdup_printf(tr("Remove bridge: %s"), name);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(remove), GTK_ACCESSIBLE_PROPERTY_LABEL, remove_label, -1);
+        gtk_widget_set_tooltip_text(remove, tr("Remove bridge"));
+        gtk_widget_add_css_class(remove, "bridge-remove");
+        gtk_widget_set_valign(remove, GTK_ALIGN_CENTER);
+        gtk_box_append(item, remove);
+        g_object_set_data(G_OBJECT(remove), "bridge-row", row);
+        g_signal_connect(remove, "clicked", G_CALLBACK(remove_bridge), app);
+    }
+}
+
+static void update_bridge_page(App *app)
+{
+    if (!app->bridge_text || !gtk_widget_get_mapped(app->bridge_page))
+        return;
+    g_autofree char *manual = enabled_bridges(app, TRUE);
+    g_autofree char *automatic = enabled_bridges(app, FALSE);
+    gboolean available = app->phase != STOPPING && app->phase != QR;
+    if (app->catalog_dirty) {
+        GtkWidget *row;
+        while ((row = gtk_widget_get_first_child(app->bridge_rows)))
+            gtk_box_remove(GTK_BOX(app->bridge_rows), row);
+        g_autofree char *all_manual = read_bridges(app->saved, "manual\n");
+        g_autofree char *all_auto = read_automatic(app);
+        append_bridge_rows(app, GTK_BOX(app->bridge_rows), "Manual bridges", all_manual, TRUE);
+        append_bridge_rows(app, GTK_BOX(app->bridge_rows), "Fetched bridges", all_auto, FALSE);
+        app->catalog_dirty = FALSE;
+    }
+    gtk_widget_set_sensitive(app->pick_manual, available && manual);
+    gtk_widget_set_sensitive(app->pick_auto, available && automatic);
+    g_autofree char *state = app->tor ?
+        g_strdup_printf(tr("Current: %s"), tr(mode_labels[app->current_mode])) :
+        g_strdup_printf(tr("Next connection: %s"), tr(mode_labels[app->mode]));
+    gtk_label_set_text(GTK_LABEL(app->bridge_text), state);
+    g_auto(GStrv) active = g_strsplit(app->active_bridges ? app->active_bridges : "", "\n", -1);
+    for (GtkWidget *child = gtk_widget_get_first_child(app->bridge_rows); child; child = gtk_widget_get_next_sibling(child)) {
+        BridgeRow *row = g_object_get_data(G_OBJECT(child), "bridge-row");
+        if (!row)
             continue;
-        g_autofree char *fingerprint = g_ascii_strup(fields[2], -1);
-        g_autoptr(GUri) uri = g_str_has_prefix(fields[3], "url=") ?
-            g_uri_parse(fields[3] + 4, G_URI_FLAGS_ENCODED, NULL) : NULL;
-        BridgeStatus status = app->bridge_status ?
-            GPOINTER_TO_INT(g_hash_table_lookup(app->bridge_status, fingerprint)) : BRIDGE_UNKNOWN;
         const char *description = "No observations yet";
-        if (status == BRIDGE_CIRCUIT)
+        g_auto(GStrv) fields = g_strsplit(row->line, " ", 4);
+        const char *id = fields[2] ? fields[2] : fields[1];
+        g_autofree char *fingerprint = g_ascii_strup(id, -1);
+        gboolean in_use = app->tor && g_strv_contains((const char *const *)active, row->line);
+        BridgeStatus status = in_use && app->bridge_status ?
+            GPOINTER_TO_INT(g_hash_table_lookup(app->bridge_status, fingerprint)) : BRIDGE_UNKNOWN;
+        if (!gtk_check_button_get_active(row->check))
+            description = in_use ? "Disabled for the next connection" : "Disabled";
+        else if (status == BRIDGE_CIRCUIT)
             description = "Used by a built Tor circuit";
         else if (status == BRIDGE_REACHABLE)
             description = "Tor reached this bridge";
@@ -1249,52 +1787,48 @@ static void append_bridge_list(App *app, GString *text, const char *title, const
             description = "Tor marked this bridge unavailable";
         else if (g_hash_table_contains(app->bridge_success, fingerprint))
             description = "Used earlier in this session";
-        g_string_append_printf(text, "%u. %s\n    %s\n", i + 1,
-            uri && g_uri_get_host(uri) ? g_uri_get_host(uri) : "WebTunnel", description);
+        gtk_label_set_text(row->status, tr(description));
     }
-    g_string_append_c(text, '\n');
 }
 
-static void update_bridge_page(App *app)
+static void pick_source_clicked(GtkButton *button, gpointer data)
 {
-    if (!app->bridge_text || !gtk_widget_get_mapped(app->bridge_page))
+    App *app = data;
+    BridgeChoice choice = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "bridge-choice"));
+    sync_mode_selection(app, choice);
+    gtk_stack_set_visible_child_name(app->pages, "connection");
+    change_source(app, choice);
+}
+
+static void update_catalog_actions(App *app)
+{
+    gboolean can_fetch = !app->catalog_fetch && !app->helper && app->phase != STOPPING && app->phase != QR;
+    gtk_widget_set_sensitive(app->fetch, can_fetch);
+
+    if (!app->catalog_status)
         return;
-    g_autofree char *manual = read_bridges(app->saved, "manual\n");
-    g_autofree char *automatic = read_automatic(app);
-    gboolean available = app->phase == IDLE || app->phase == ONLINE;
-    gtk_widget_set_sensitive(app->pick_manual, available && manual && !(app->phase == ONLINE && app->manual));
-    gtk_widget_set_sensitive(app->pick_auto, available && automatic && !(app->phase == ONLINE && !app->manual && !app->verify_bridges));
-    gtk_widget_set_sensitive(app->pick_fetch, available);
-    g_autoptr(GString) text = g_string_new(NULL);
-    if (app->tor && app->active_bridges) {
-        g_string_append_printf(text, "Current: %s · %s\n\n",
-            app->manual ? "manual bridges" : app->verify_bridges ? "new bridges under verification" : "automatic bridges",
-            app->force_proxy || app->alternate_route ? "through a local proxy" : "direct");
-    } else if (app->phase == FETCH) {
-        g_string_append(text, "Current: fetching new bridges\n\n");
-    } else {
-        g_string_append_printf(text, "Next connection: %s\n\n",
-            app->prefer_auto && automatic ? "automatic bridges" : manual ? "manual bridges" :
-            automatic ? "automatic bridges" : "fetch bridges");
-    }
-    if (app->tor && app->verify_bridges)
-        append_bridge_list(app, text, "New bridges", app->active_bridges);
-    append_bridge_list(app, text, "Manual bridges", manual);
-    append_bridge_list(app, text, "Last verified automatic bridges", automatic);
-    if (g_strcmp0(gtk_label_get_text(GTK_LABEL(app->bridge_text)), text->str))
-        gtk_label_set_text(GTK_LABEL(app->bridge_text), text->str);
+    gtk_label_set_text(GTK_LABEL(app->catalog_status), tr(app->catalog_message ? app->catalog_message : ""));
+    gtk_widget_set_sensitive(app->pick_fetch, can_fetch);
 }
 
-static void pick_manual_clicked(GtkButton *button, gpointer data)
+static void fetch_from_list(GtkButton *trigger, gpointer data)
 {
-    (void)button;
-    change_source(data, PICK_MANUAL);
+    App *app = data;
+    GtkDropDown *transports = g_object_get_data(G_OBJECT(trigger), "fetch-transport");
+    const char *const requests[] = { "\"webtunnel\"", "\"obfs4\"", "\"snowflake\"", "\"meek\"" };
+    guint index = gtk_drop_down_get_selected(transports);
+    if (index >= G_N_ELEMENTS(requests))
+        return;
+    g_object_set_data(G_OBJECT(trigger), "transport", (gpointer)requests[index]);
+    fetch_clicked(trigger, app);
 }
 
-static void pick_auto_clicked(GtkButton *button, gpointer data)
+static void open_bridge_sources(GtkButton *trigger, gpointer data)
 {
-    (void)button;
-    change_source(data, PICK_AUTO);
+    App *app = data;
+    const char *uri = g_object_get_data(G_OBJECT(trigger), "bridge-source-url");
+    g_autoptr(GtkUriLauncher) launcher = gtk_uri_launcher_new(uri);
+    gtk_uri_launcher_launch(launcher, app->window, NULL, NULL, NULL);
 }
 
 static void bridges_clicked(GtkButton *trigger, gpointer data)
@@ -1302,33 +1836,189 @@ static void bridges_clicked(GtkButton *trigger, gpointer data)
     (void)trigger;
     App *app = data;
     if (!app->bridge_page) {
-        GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
-        app->bridge_page = GTK_WIDGET(body);
-        gtk_widget_add_css_class(app->bridge_page, "body");
-        GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
-        gtk_box_append(body, GTK_WIDGET(heading));
-        GtkWidget *back = button("Back", "outlined", heading, G_CALLBACK(close_logs), app);
-        gtk_widget_set_hexpand(back, FALSE);
-        label(heading, "WebTunnel bridges", "state");
+        GtkBox *page = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+        app->bridge_page = GTK_WIDGET(page);
+        GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+        gtk_widget_add_css_class(GTK_WIDGET(heading), "top-bar");
+        gtk_box_append(page, GTK_WIDGET(heading));
+        button("Back", "text-action", heading, G_CALLBACK(close_logs), app);
+        label(heading, "Bridge management", "state");
 
-        GtkWidget *scroll = gtk_scrolled_window_new();
-        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-        gtk_widget_set_vexpand(scroll, TRUE);
-        gtk_box_append(body, scroll);
-        GtkBox *list = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
+        GtkBox *body = scroll_page(page);
+        app->bridge_text = label(body, "", "muted");
+        GtkBox *tools = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 6));
+        gtk_widget_add_css_class(GTK_WIDGET(tools), "connection");
+        gtk_box_append(body, GTK_WIDGET(tools));
+        GtkBox *fetch = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+        gtk_box_append(tools, GTK_WIDGET(fetch));
+        const char *const options[] = { "WebTunnel", "obfs4", "Snowflake", "Meek", NULL };
+        GtkWidget *transport = gtk_drop_down_new_from_strings(options);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(transport), GTK_ACCESSIBLE_PROPERTY_LABEL, tr("Bridge transport"), -1);
+        gtk_widget_set_hexpand(transport, TRUE);
+        gtk_box_append(fetch, transport);
+        app->pick_fetch = button("Fetch more", "filled", fetch, G_CALLBACK(fetch_from_list), app);
+        g_object_set_data(G_OBJECT(app->pick_fetch), "fetch-transport", transport);
+        app->catalog_status = label(tools, "", "muted");
+        GtkBox *sources = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4));
+        gtk_box_append(tools, GTK_WIDGET(sources));
+        GtkWidget *website = button("Tor Project", "text-action", sources, G_CALLBACK(open_bridge_sources), app);
+        g_object_set_data(G_OBJECT(website), "bridge-source-url", "https://bridges.torproject.org/");
+        GtkWidget *telegram = button("Telegram bot", "text-action", sources, G_CALLBACK(open_bridge_sources), app);
+        g_object_set_data(G_OBJECT(telegram), "bridge-source-url", "https://t.me/GetBridgesBot");
+
+        GtkBox *list = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
         gtk_widget_add_css_class(GTK_WIDGET(list), "bridge-list");
-        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(list));
-        app->bridge_text = label(list, "", "bridge-rows");
-        gtk_label_set_wrap_mode(GTK_LABEL(app->bridge_text), PANGO_WRAP_WORD_CHAR);
-        app->pick_manual = button("Use manual bridges", "outlined", body, G_CALLBACK(pick_manual_clicked), app);
-        app->pick_auto = button("Use fetched bridges", "outlined", body, G_CALLBACK(pick_auto_clicked), app);
-        app->pick_fetch = button("Fetch new bridges", "filled", body, G_CALLBACK(fetch_clicked), app);
+        gtk_box_append(body, GTK_WIDGET(list));
+        app->bridge_rows = GTK_WIDGET(list);
+        app->catalog_dirty = TRUE;
         g_signal_connect_swapped(app->bridge_page, "map", G_CALLBACK(update_bridge_page), app);
         gtk_stack_add_named(app->pages, app->bridge_page, "bridges");
     }
     gtk_stack_set_visible_child_name(app->pages, "bridges");
+    update_catalog_actions(app);
     update_bridge_page(app);
+    if (app->phase == ONLINE)
+        control_refresh(app, FALSE);
 }
+
+static void sync_mode_selection(App *app, BridgeChoice choice)
+{
+    if (choice == app->mode)
+        return;
+    g_key_file_set_string(app->settings, "Settings", "method", mode_ids[choice]);
+    if (write_keyfile(app->settings, app->settings_path)) {
+        app->mode = choice;
+        update_details(app);
+    } else {
+        g_key_file_set_string(app->settings, "Settings", "method", mode_ids[app->mode]);
+        if (app->phase == IDLE)
+            display(app, IDLE, "Could not save settings.");
+        else
+            add_log(app, "Application", "Could not save settings.");
+    }
+    app->saving_mode = TRUE;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(app->mode_picker), app->mode);
+    app->saving_mode = FALSE;
+}
+
+static void mode_changed(GObject *picker, GParamSpec *param, gpointer data)
+{
+    (void)param;
+    App *app = data;
+    guint choice = gtk_drop_down_get_selected(GTK_DROP_DOWN(picker));
+    if (!app->saving_mode && choice < PICK_FETCH)
+        sync_mode_selection(app, choice);
+}
+
+static void main_fetch_clicked(GtkButton *button, gpointer data)
+{
+    bridges_clicked(button, data);
+    fetch_clicked(button, data);
+}
+
+static void build_window_content(App *app)
+{
+    app->log_page = app->bridge_page = app->bridge_text = app->catalog_status = NULL;
+    app->log_buffer = NULL;
+    app->log_view = NULL;
+    app->log_scroll = NULL;
+    app->log_pin = 0;
+    GtkBox *page = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+    app->pages = GTK_STACK(gtk_stack_new());
+    gtk_stack_set_hhomogeneous(app->pages, FALSE);
+    gtk_stack_set_vhomogeneous(app->pages, FALSE);
+    gtk_stack_add_named(app->pages, GTK_WIDGET(page), "connection");
+    gtk_window_set_child(app->window, GTK_WIDGET(app->pages));
+    GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    gtk_widget_add_css_class(GTK_WIDGET(heading), "top-bar");
+    gtk_box_append(page, GTK_WIDGET(heading));
+    GtkWidget *title = label(heading, "Mostik", "headline");
+    gtk_widget_set_hexpand(title, TRUE);
+    app->settings_button = button("Settings", "text-action", heading, G_CALLBACK(settings_clicked), app);
+    gtk_widget_set_hexpand(app->settings_button, FALSE);
+    GtkWidget *logs = button("Log", "text-action", heading, G_CALLBACK(logs_clicked), app);
+    gtk_widget_set_hexpand(logs, FALSE);
+    GtkBox *body = scroll_page(page);
+    GtkBox *card = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
+    gtk_widget_add_css_class(GTK_WIDGET(card), "connection");
+    gtk_box_append(body, GTK_WIDGET(card));
+    app->status = label(card, "Disconnected", "state");
+    g_autofree char *endpoint = g_strdup_printf("SOCKS5  ·  127.0.0.1:%d", app->port);
+    app->endpoint = label(card, endpoint, "endpoint");
+    gtk_label_set_selectable(GTK_LABEL(app->endpoint), TRUE);
+    app->monitor = label(card, "", "muted");
+    gtk_label_set_wrap(GTK_LABEL(app->monitor), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(app->monitor), PANGO_ELLIPSIZE_END);
+    gtk_label_set_wrap(GTK_LABEL(app->status), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
+    g_object_bind_property(app->monitor, "label", app->monitor, "tooltip-text", G_BINDING_SYNC_CREATE);
+    g_object_bind_property(app->status, "label", app->status, "tooltip-text", G_BINDING_SYNC_CREATE);
+    app->progress = gtk_progress_bar_new();
+    gtk_box_append(card, app->progress);
+    GtkBox *method = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 4));
+    gtk_box_append(card, GTK_WIDGET(method));
+    GtkWidget *method_label = label(method, "Connection method", "section");
+    const char *names[G_N_ELEMENTS(mode_labels)];
+    for (guint i = 0; i < G_N_ELEMENTS(names); i++)
+        names[i] = mode_labels[i] ? tr(mode_labels[i]) : NULL;
+    app->mode_picker = gtk_drop_down_new_from_strings(names);
+    gtk_widget_set_hexpand(app->mode_picker, TRUE);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(app->mode_picker), app->mode);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(app->mode_picker), GTK_ACCESSIBLE_RELATION_LABELLED_BY,
+        method_label, NULL, -1);
+    app->method_stack = gtk_stack_new();
+    gtk_stack_add_named(GTK_STACK(app->method_stack), app->mode_picker, "choice");
+    app->active_method = gtk_label_new(NULL);
+    gtk_widget_add_css_class(app->active_method, "active-method");
+    gtk_label_set_xalign(GTK_LABEL(app->active_method), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(app->active_method), PANGO_ELLIPSIZE_END);
+    gtk_stack_add_named(GTK_STACK(app->method_stack), app->active_method, "active");
+    gtk_box_append(method, app->method_stack);
+    g_signal_connect(app->mode_picker, "notify::selected", G_CALLBACK(mode_changed), app);
+    app->toggle = button("Connect", "filled", card, G_CALLBACK(toggle), app);
+    gtk_widget_set_halign(app->toggle, GTK_ALIGN_END);
+    gtk_widget_add_css_class(app->toggle, "connection-toggle");
+
+    GtkBox *bridges = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
+    gtk_widget_add_css_class(GTK_WIDGET(bridges), "connection");
+    gtk_box_append(body, GTK_WIDGET(bridges));
+    label(bridges, "Bridges", "section");
+    app->details = label(bridges, "", "muted");
+    GtkWidget *actions = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(actions), GTK_SELECTION_NONE);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(actions), 4);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(actions), 4);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(actions), 3);
+    gtk_box_append(bridges, actions);
+    button("Manage bridges", "tonal", actions, G_CALLBACK(bridges_clicked), app);
+    app->fetch = button("Fetch bridges", "outlined", actions, G_CALLBACK(main_fetch_clicked), app);
+    if (app->phase == IDLE) {
+        g_autofree char *saved = load_bridges(app);
+    }
+
+    GtkWidget *imports = gtk_menu_button_new();
+    gtk_widget_add_css_class(imports, "import-trigger");
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(imports), tr("Import"));
+    gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(imports), TRUE);
+    GtkWidget *popover = gtk_popover_new();
+    GtkBox *sources = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 2));
+    gtk_widget_add_css_class(GTK_WIDGET(sources), "import-menu");
+    gtk_popover_set_child(GTK_POPOVER(popover), GTK_WIDGET(sources));
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(imports), popover);
+    gtk_flow_box_append(GTK_FLOW_BOX(actions), imports);
+    app->paste = button("Add bridge lines", "text-action", sources, G_CALLBACK(paste_clicked), app);
+    app->image = button("QR from image", "text-action", sources, G_CALLBACK(image_clicked), app);
+    app->camera = button("QR from camera", "text-action", sources, G_CALLBACK(camera_clicked), app);
+    g_signal_connect_swapped(app->paste, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    g_signal_connect_swapped(app->image, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    g_signal_connect_swapped(app->camera, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    app->import_status = label(bridges, "", "muted");
+    sync_connection_widgets(app);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress), app->percent / 100.0);
+    gtk_window_set_focus(app->window, app->toggle);
+}
+
+
 
 static void activate(GtkApplication *gui, gpointer data)
 {
@@ -1339,106 +2029,167 @@ static void activate(GtkApplication *gui, gpointer data)
     }
     app->window = GTK_WINDOW(gtk_application_window_new(gui));
     gtk_window_set_title(app->window, "Mostik");
-    gtk_window_set_default_size(app->window, 500, 540);
+    gtk_window_set_default_size(app->window, 580, 600);
     gtk_widget_add_css_class(GTK_WIDGET(app->window), "mostik-gui");
     g_signal_connect(app->window, "close-request", G_CALLBACK(close_window), app);
     g_autofree char *css_path = find_asset(app, "share", "style.css");
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
     gtk_css_provider_load_from_path(css, css_path);
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(app->window)),
-        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
 
-    GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 18));
-    gtk_widget_add_css_class(GTK_WIDGET(body), "body");
-    app->pages = GTK_STACK(gtk_stack_new());
-    gtk_stack_set_hhomogeneous(app->pages, FALSE);
-    gtk_stack_set_vhomogeneous(app->pages, FALSE);
-    gtk_stack_add_named(app->pages, GTK_WIDGET(body), "connection");
-    gtk_window_set_child(app->window, GTK_WIDGET(app->pages));
-    GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
-    gtk_box_append(body, GTK_WIDGET(heading));
-    GtkWidget *title = label(heading, "Mostik", "headline");
-    gtk_widget_set_hexpand(title, TRUE);
-    GtkWidget *logs = button("Log", "outlined", heading, G_CALLBACK(logs_clicked), app);
-    gtk_widget_set_hexpand(logs, FALSE);
-    GtkBox *card = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
-    gtk_widget_add_css_class(GTK_WIDGET(card), "connection");
-    gtk_box_append(body, GTK_WIDGET(card));
-    app->status = label(card, "Disconnected", "state");
-    g_autofree char *endpoint = g_strdup_printf("SOCKS5  ·  127.0.0.1:%d", app->port);
-    GtkWidget *address = label(card, endpoint, "endpoint");
-    gtk_label_set_selectable(GTK_LABEL(address), TRUE);
-    app->monitor = label(card, "", "muted");
-    app->progress = gtk_progress_bar_new();
-    gtk_box_append(card, app->progress);
-    app->toggle = button("Connect", "filled", card, G_CALLBACK(toggle), app);
-
-    GtkBox *bridges = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
-    gtk_box_append(body, GTK_WIDGET(bridges));
-    label(bridges, "WebTunnel bridges", "section");
-    app->details = label(bridges, "", "muted");
-    button("Bridge list", "outlined", bridges, G_CALLBACK(bridges_clicked), app);
-    g_autofree char *saved = load_bridges(app);
-    app->fetch = button("Fetch bridges and connect", "text-action", bridges, G_CALLBACK(fetch_clicked), app);
-    GtkBox *sources = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
-    gtk_box_append(bridges, GTK_WIDGET(sources));
-    app->image = button("QR from image", "outlined", sources, G_CALLBACK(image_clicked), app);
-    app->camera = button("QR from camera", "outlined", sources, G_CALLBACK(camera_clicked), app);
-    app->paste = button("Paste bridge lines", "outlined", bridges, G_CALLBACK(paste_clicked), app);
-    display(app, IDLE, "Disconnected");
-    gtk_window_set_focus(app->window, app->toggle);
+    app->status_message = g_strdup("Disconnected");
+    build_window_content(app);
+    set_monitor(app, "SOCKS5 check paused");
     gtk_window_present(app->window);
     if (app->qr_file)
         start_qr(app, app->qr_file);
     else if (app->autoconnect)
-        connect_selected(app, PICK_DEFAULT);
+        connect_selected(app, app->mode);
 }
 
-static gboolean configure_upstream(App *app)
+static gboolean country_valid(const char *country)
 {
-    const char *explicit = g_getenv("MOSTIK_UPSTREAM_SOCKS");
-    app->force_proxy = explicit && *explicit;
-    const char *socks = app->force_proxy ? explicit : g_getenv("MOSTIK_FALLBACK_SOCKS");
-    if (socks && *socks) {
-        const char *prefix = "127.0.0.1:";
-        guint64 number = 0;
-        if (!g_str_has_prefix(socks, prefix) ||
-            !g_ascii_string_to_unsigned(socks + strlen(prefix), 10, 1, 65535, &number, NULL) ||
-            number == (guint)app->port)
-            return FALSE;
-        app->proxy_config = g_strdup_printf("Socks5Proxy 127.0.0.1:%" G_GUINT64_FORMAT "\n", number);
-        return TRUE;
+    return country && strlen(country) == 2 && g_ascii_islower(country[0]) && g_ascii_islower(country[1]);
+}
+
+typedef struct {
+    GtkDropDown *language;
+    GtkSpinButton *port;
+    GtkEntry *country;
+    GtkSwitch *autoconnect;
+    GtkLabel *status;
+} SettingsForm;
+
+static void save_settings(GtkButton *button, gpointer data)
+{
+    App *app = data;
+    GtkWindow *window = GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(button)));
+    SettingsForm *form = g_object_get_data(G_OBJECT(window), "settings-form");
+    int port = app->configured_port;
+    if (!app->port_override) {
+        const char *number = gtk_editable_get_text(GTK_EDITABLE(form->port));
+        guint64 value = 0;
+        if (!g_ascii_string_to_unsigned(number, 10, 1, 65535, &value, NULL)) {
+            gtk_label_set_text(form->status, tr("Enter a port between 1 and 65535."));
+            return;
+        }
+        port = value;
     }
-    const char *keys[] = { "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" };
-    for (guint i = 0; i < G_N_ELEMENTS(keys); i++) {
-        const char *value = g_getenv(keys[i]);
-        g_autoptr(GUri) uri = value ? g_uri_parse(value, G_URI_FLAGS_NONE, NULL) : NULL;
-        if (!uri || g_uri_get_userinfo(uri) || g_uri_get_port(uri) <= 0 ||
-            g_uri_get_port(uri) == app->port ||
-            (g_strcmp0(g_uri_get_host(uri), "127.0.0.1") && g_strcmp0(g_uri_get_host(uri), "localhost")))
-            continue;
-        const char *scheme = g_uri_get_scheme(uri);
-        if (!g_strcmp0(scheme, "http"))
-            app->proxy_config = g_strdup_printf("HTTPSProxy 127.0.0.1:%d\n", g_uri_get_port(uri));
-        else if (!g_strcmp0(scheme, "socks5") || !g_strcmp0(scheme, "socks5h"))
-            app->proxy_config = g_strdup_printf("Socks5Proxy 127.0.0.1:%d\n", g_uri_get_port(uri));
-        if (app->proxy_config)
-            break;
+    g_autofree char *country = g_ascii_strdown(gtk_editable_get_text(GTK_EDITABLE(form->country)), -1);
+    if (!country_valid(country)) {
+        gtk_label_set_text(form->status, tr("Enter a two-letter country code."));
+        return;
     }
-    return TRUE;
+    gboolean russian = gtk_drop_down_get_selected(form->language) == 1;
+    gboolean autoconnect = gtk_switch_get_active(form->autoconnect);
+    gboolean language_changed = russian != is_russian();
+    g_autoptr(GKeyFile) settings = g_key_file_new();
+    g_key_file_set_string(settings, "Settings", "method", mode_ids[app->mode]);
+    g_key_file_set_string(settings, "Settings", "language", russian ? "ru" : "en");
+    g_key_file_set_integer(settings, "Settings", "port", app->port_override ?
+        g_key_file_get_integer(app->settings, "Settings", "port", NULL) : port);
+    if (app->country_override) {
+        g_autofree char *previous = g_key_file_get_string(app->settings, "Settings", "country", NULL);
+        g_key_file_set_string(settings, "Settings", "country", country_valid(previous) ? previous : "ru");
+    } else {
+        g_key_file_set_string(settings, "Settings", "country", country);
+    }
+    g_key_file_set_boolean(settings, "Settings", "autoconnect", autoconnect);
+    if (!write_keyfile(settings, app->settings_path)) {
+        gtk_label_set_text(form->status, tr("Could not save settings."));
+        return;
+    }
+    g_key_file_unref(app->settings);
+    app->settings = g_steal_pointer(&settings);
+    app->configured_port = port;
+    if (app->phase == IDLE)
+        app->port = port;
+    app->autoconnect = autoconnect;
+    g_free(app->country);
+    app->country = g_steal_pointer(&country);
+    g_autofree char *monitor = g_strdup(gtk_label_get_text(GTK_LABEL(app->monitor)));
+    set_russian(russian);
+    gtk_window_destroy(window);
+    if (language_changed) {
+        build_window_content(app);
+        set_monitor(app, app->phase == IDLE ? "SOCKS5 check paused" : monitor);
+    }
+    update_endpoint(app);
+}
+
+static void settings_clicked(GtkButton *trigger, gpointer data)
+{
+    (void)trigger;
+    App *app = data;
+    GtkWindow *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_title(window, tr("Settings"));
+    gtk_window_set_default_size(window, 460, -1);
+    gtk_window_set_transient_for(window, app->window);
+    gtk_window_set_destroy_with_parent(window, TRUE);
+    gtk_window_set_modal(window, TRUE);
+    GtkBox *body = dialog_body(window);
+    label(body, "Settings", "state");
+    SettingsForm *form = g_new0(SettingsForm, 1);
+    g_object_set_data_full(G_OBJECT(window), "settings-form", form, g_free);
+    const char *const languages[] = { "English", "Русский", NULL };
+    GtkWidget *language = gtk_drop_down_new_from_strings(languages);
+    form->language = GTK_DROP_DOWN(language);
+    gtk_drop_down_set_selected(form->language, is_russian() ? 1 : 0);
+    GtkWidget *language_label = label(body, "Language", "section");
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(language), GTK_ACCESSIBLE_RELATION_LABELLED_BY, language_label, NULL, -1);
+    gtk_box_append(body, language);
+    GtkWidget *port_label = label(body, "Local SOCKS5 port", "section");
+    GtkWidget *port = gtk_spin_button_new_with_range(1, 65535, 1);
+    form->port = GTK_SPIN_BUTTON(port);
+    gtk_spin_button_set_value(form->port, app->configured_port);
+    gtk_widget_set_sensitive(port, !app->port_override);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(port), GTK_ACCESSIBLE_RELATION_LABELLED_BY, port_label, NULL, -1);
+    gtk_box_append(body, port);
+    if (app->wanted && !app->port_override)
+        label(body, "The new port applies after reconnecting.", "muted");
+    GtkWidget *country_label = label(body, "Bridge request country", "section");
+    GtkWidget *country = gtk_entry_new();
+    form->country = GTK_ENTRY(country);
+    gtk_entry_set_max_length(form->country, 2);
+    gtk_editable_set_text(GTK_EDITABLE(country), app->country);
+    gtk_widget_set_sensitive(country, !app->country_override);
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(country), GTK_ACCESSIBLE_RELATION_LABELLED_BY, country_label, NULL, -1);
+    gtk_box_append(body, country);
+    if (app->port_override || app->country_override)
+        label(body, "Locked fields are set by launch arguments.", "muted");
+    GtkBox *startup = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    gtk_box_append(body, GTK_WIDGET(startup));
+    GtkWidget *startup_label = label(startup, "Connect when Mostik opens", "section");
+    gtk_widget_set_hexpand(startup_label, TRUE);
+    form->autoconnect = GTK_SWITCH(gtk_switch_new());
+    gtk_switch_set_active(form->autoconnect,
+        g_key_file_get_boolean(app->settings, "Settings", "autoconnect", NULL));
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(form->autoconnect), GTK_ACCESSIBLE_RELATION_LABELLED_BY,
+        startup_label, NULL, -1);
+    gtk_box_append(startup, GTK_WIDGET(form->autoconnect));
+    form->status = GTK_LABEL(label(body, "", "error"));
+    GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+    gtk_box_append(body, GTK_WIDGET(actions));
+    GtkWidget *cancel = button("Cancel", "outlined", actions, NULL, app);
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(gtk_window_destroy), window);
+    button("Save settings", "filled", actions, G_CALLBACK(save_settings), app);
+    gtk_window_present(window);
 }
 
 int main(int argc, char **argv)
 {
     gboolean print_version = FALSE;
-    App app = { .port = 9050, .lock = -1, .check_interval = 15, .bootstrap_stall = 25 };
+    g_autofree char *mode_override = NULL;
+    App app = { .port = 9050, .port_override = G_MININT, .lock = -1, .check_interval = 15, .bootstrap_stall = 25 };
     GOptionEntry flags[] = {
         { "version", 0, 0, G_OPTION_ARG_NONE, &print_version, "Print the application version", NULL },
-        { "port", 0, 0, G_OPTION_ARG_INT, &app.port, "Local SOCKS5 port", "PORT" },
+        { "port", 0, 0, G_OPTION_ARG_INT, &app.port_override, "Local SOCKS5 port", "PORT" },
         { "state", 0, 0, G_OPTION_ARG_FILENAME, &app.state, "Private state directory", "DIR" },
         { "bundle", 0, 0, G_OPTION_ARG_FILENAME, &app.bundle, "Tor Expert Bundle directory", "DIR" },
         { "check-interval", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_INT, &app.check_interval, NULL, NULL },
         { "bootstrap-stall", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_INT, &app.bootstrap_stall, NULL, NULL },
+        { "mode", 0, 0, G_OPTION_ARG_STRING, &mode_override, "Connection method", "smart|manual|fetched|direct|snowflake|obfs4|meek" },
         { "country", 0, 0, G_OPTION_ARG_STRING, &app.country, "Moat country code (default ru)", "CC" },
         { "camera", 0, 0, G_OPTION_ARG_FILENAME, &app.device, "V4L2 camera", "DEVICE" },
         { "qr-file", 0, 0, G_OPTION_ARG_FILENAME, &app.qr_file, "Import a QR image at startup", "FILE" },
@@ -1450,9 +2201,9 @@ int main(int argc, char **argv)
     g_option_context_add_main_entries(options, flags, NULL);
     g_autoptr(GError) error = NULL;
     if (!g_option_context_parse(options, &argc, &argv, &error) || argc != 1 ||
-        app.port < 1 || app.port > 65535 || app.check_interval < 1 || app.check_interval > 3600 || app.bootstrap_stall < 1 || app.bootstrap_stall > 90 ||
-        (app.country && (strlen(app.country) != 2 || !g_ascii_islower(app.country[0]) ||
-                         !g_ascii_islower(app.country[1])))) {
+        (app.port_override != G_MININT && (app.port_override < 1 || app.port_override > 65535)) || app.check_interval < 1 || app.check_interval > 3600 || app.bootstrap_stall < 1 || app.bootstrap_stall > 90 ||
+        (app.country && !country_valid(app.country)) ||
+        (mode_override && !g_strv_contains(mode_ids, mode_override))) {
         g_printerr("%s\n", error ? error->message : "Invalid arguments");
         return 2;
     }
@@ -1460,10 +2211,8 @@ int main(int argc, char **argv)
         g_print("mostik-gui %s\n", MOSTIK_VERSION);
         return 0;
     }
-    if (!configure_upstream(&app)) {
-        g_printerr("A SOCKS upstream or fallback must use a different local 127.0.0.1 port.\n");
-        return 2;
-    }
+    if (app.port_override == G_MININT)
+        app.port_override = 0;
     g_autofree char *binary = g_file_read_link("/proc/self/exe", NULL);
     app.home = g_path_get_dirname(binary ? binary : argv[0]);
     app.prefix = g_path_get_dirname(app.home);
@@ -1486,8 +2235,6 @@ int main(int argc, char **argv)
     }
     if (!app.device)
         app.device = g_strdup("/dev/video0");
-    if (!app.country)
-        app.country = g_strdup("ru");
     umask(0077);
     struct stat status;
     if (strpbrk(app.state, "\r\n") || (app.bundle && strpbrk(app.bundle, "\r\n")) ||
@@ -1502,6 +2249,30 @@ int main(int argc, char **argv)
         g_printerr("The Mostik state directory is already in use or inaccessible.\n");
         return 2;
     }
+    app.settings_path = g_build_filename(app.state, "settings.ini", NULL);
+    app.disabled_path = g_build_filename(app.state, "disabled-bridges.ini", NULL);
+    app.settings = g_key_file_new();
+    app.disabled = g_key_file_new();
+    g_key_file_load_from_file(app.settings, app.settings_path, G_KEY_FILE_NONE, NULL);
+    g_key_file_load_from_file(app.disabled, app.disabled_path, G_KEY_FILE_NONE, NULL);
+    g_autofree char *language = g_key_file_get_string(app.settings, "Settings", "language", NULL);
+    set_russian(!g_strcmp0(language, "ru"));
+    int stored_port = g_key_file_get_integer(app.settings, "Settings", "port", NULL);
+    app.port = app.port_override ? app.port_override : stored_port >= 1 && stored_port <= 65535 ? stored_port : 9050;
+    app.configured_port = app.port;
+    app.country_override = app.country != NULL;
+    if (!app.country) {
+        app.country = g_key_file_get_string(app.settings, "Settings", "country", NULL);
+        if (!country_valid(app.country)) {
+            g_free(app.country);
+            app.country = g_strdup("ru");
+        }
+    }
+    g_autofree char *method = g_key_file_get_string(app.settings, "Settings", "method", NULL);
+    for (guint i = 0; mode_ids[i]; i++)
+        if (!g_strcmp0(mode_override ? mode_override : method, mode_ids[i]))
+            app.mode = i;
+    app.autoconnect |= g_key_file_get_boolean(app.settings, "Settings", "autoconnect", NULL);
     app.saved = g_build_filename(app.state, "bridges", NULL);
     app.auto_saved = g_build_filename(app.state, "bridges-auto", NULL);
     app.choice_path = g_build_filename(app.state, "bridge-source", NULL);
@@ -1527,7 +2298,7 @@ int main(int argc, char **argv)
                 start_qr(&app, app.qr_file);
             }
         } else {
-            connect_selected(&app, PICK_DEFAULT);
+            connect_selected(&app, app.mode);
         }
         if (!app.quitting)
             g_main_loop_run(app.loop);
@@ -1551,11 +2322,16 @@ int main(int argc, char **argv)
     g_free(app.control_path);
     g_free(app.cookie_path);
     g_free(app.choice_path);
+    g_free(app.settings_path);
+    g_free(app.disabled_path);
+    g_free(app.catalog_message);
+    g_key_file_unref(app.settings);
+    g_key_file_unref(app.disabled);
     g_clear_pointer(&app.bridge_status, g_hash_table_unref);
     g_hash_table_unref(app.bridge_success);
     g_free(app.auto_saved);
     g_free(app.active_bridges);
-    g_free(app.proxy_config);
+    g_free(app.status_message);
     g_free(app.config);
     g_free(app.device);
     g_free(app.country);

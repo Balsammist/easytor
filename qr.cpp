@@ -1,4 +1,5 @@
 #include "bridges.h"
+#include "camera-frame.h"
 #include <ZXing/ReadBarcode.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
@@ -13,27 +14,31 @@ static char *decode(const ZXing::ImageView &image, bool exhaustive)
 {
     auto options = ZXing::ReaderOptions()
         .formats(ZXing::BarcodeFormat::QRCode)
-        .tryRotate(true).tryInvert(true).tryDownscale(true).tryHarder(exhaustive)
+        .tryRotate(true).tryInvert(true).tryDownscale(true).tryHarder(true)
         .textMode(ZXing::TextMode::Plain);
     g_autoptr(GString) lines = g_string_new(nullptr);
-    auto collect = [&](const ZXing::ImageView &area) {
-        for (const auto &result : ZXing::ReadBarcodes(area, options)) {
+    auto collect = [&](const ZXing::ImageView &area, const ZXing::ReaderOptions &reader) {
+        for (const auto &result : ZXing::ReadBarcodes(area, reader)) {
             if (!result.isValid())
                 continue;
             auto text = result.text();
             if (text.find('\0') != std::string::npos)
                 continue;
-            g_autofree char *bridges = bridges_parse(text.c_str());
+            g_autofree char *bridges = bridges_from_qr(text.c_str());
             if (bridges)
                 g_string_append(lines, bridges);
         }
     };
-    collect(image);
+    collect(image, options);
+    if (exhaustive && !lines->len)
+        collect(image, ZXing::ReaderOptions(options).binarizer(ZXing::Binarizer::GlobalHistogram));
+    if (!lines->len)
+        collect(image, ZXing::ReaderOptions(options).tryDownscale(false));
     if (exhaustive && !lines->len && std::max(image.width(), image.height()) > 1200) {
         int width = image.width() * 2 / 3, height = image.height() * 2 / 3;
         for (int x : {0, image.width() - width})
             for (int y : {0, image.height() - height})
-                collect(image.cropped(x, y, width, height));
+                collect(image.cropped(x, y, width, height), options);
     }
     return bridges_parse(lines->str);
 }
@@ -73,23 +78,33 @@ static void stop_with_parent(gpointer data)
         _exit(1);
 }
 
-static int scan_camera(const char *device, bool test_video)
+static int scan_camera(const char *device, bool test_video, bool high_resolution)
 {
-    constexpr gsize frame_size = 640 * 480 * 3;
+    constexpr gsize frame_size = CAMERA_FRAME_SIZE;
     const bool synthetic_qr = test_video && strcmp(device, "test-pattern");
-    const char *args[] = {
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-        test_video ? (synthetic_qr ? "-loop" : "-f") : "-f",
-        test_video ? (synthetic_qr ? "1" : "lavfi") : "v4l2",
-        "-i", test_video && !synthetic_qr ? "testsrc=size=640x480:rate=12" : device,
-        "-an", "-t", test_video ? "2" : "60",
-        "-vf", "fps=12,scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2",
-        "-c:v", "rawvideo", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", nullptr
+    g_autoptr(GPtrArray) args = g_ptr_array_new();
+    auto add = [&](std::initializer_list<const char *> values) {
+        for (const auto *value : values)
+            g_ptr_array_add(args, const_cast<char *>(value));
     };
+    add({"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"});
+    if (synthetic_qr)
+        add({"-loop", "1"});
+    else if (test_video)
+        add({"-f", "lavfi"});
+    else {
+        add({"-f", "v4l2"});
+        if (high_resolution)
+            add({"-input_format", "mjpeg", "-video_size", "1920x1080"});
+    }
+    add({"-i", test_video && !synthetic_qr ? "testsrc=size=1920x1080:rate=8" : device,
+         "-an", "-t", test_video ? "2" : "60",
+         "-vf", "fps=8,scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+         "-c:v", "rawvideo", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1", nullptr});
     g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE));
     g_subprocess_launcher_set_child_setup(launcher, stop_with_parent, GINT_TO_POINTER(getpid()), nullptr);
-    g_autoptr(GSubprocess) camera = g_subprocess_launcher_spawnv(launcher, args, nullptr);
+    g_autoptr(GSubprocess) camera = g_subprocess_launcher_spawnv(launcher, reinterpret_cast<const char *const *>(args->pdata), nullptr);
     if (!camera)
         return 2;
     alarm(test_video ? 8 : 65);
@@ -104,9 +119,9 @@ static int scan_camera(const char *device, bool test_video)
         status = 1;
         if (!packet('F', rgb, frame_size))
             break;
-        if (++frame % 3 == 0) {
-            ZXing::ImageView image(rgb, 640, 480, ZXing::ImageFormat::RGB);
-            g_autofree char *result = decode(image, false);
+        if (++frame % 2 == 0) {
+            ZXing::ImageView image(rgb, CAMERA_WIDTH, CAMERA_HEIGHT, ZXing::ImageFormat::RGB);
+            g_autofree char *result = decode(image, frame % 8 == 0);
             if (result) {
                 status = packet('B', result, strlen(result)) ? 0 : 2;
                 break;
@@ -126,8 +141,11 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "image"))
         return scan_image(argv[2]);
     if (!strcmp(argv[1], "camera"))
-        return scan_camera(argv[2], false);
+        {
+        int status = scan_camera(argv[2], false, true);
+        return status == 2 ? scan_camera(argv[2], false, false) : status;
+    }
     if (!strcmp(argv[1], "camera-test"))
-        return scan_camera(argv[2], true);
+        return scan_camera(argv[2], true, false);
     return 2;
 }

@@ -2,27 +2,27 @@
 
 [English](README.en.md) · [Русский](README.md) · [Releases](https://github.com/Balsammist/mostik-gui/releases)
 
-Mostik GUI connects to Tor through WebTunnel bridges and exposes a local SOCKS5 proxy. It is the GTK 4 desktop application for Mostik, with a Material 3–inspired interface. The project was vibe-coded with OpenAI Codex.
+Mostik GUI connects to Tor and exposes a local SOCKS5 proxy. It is the GTK 4 desktop application for Mostik, with a Material 3–inspired interface. The project was vibe-coded with OpenAI Codex.
 
 ## Install on Arch Linux
 
-Download `mostik-gui-0.1.0-1-x86_64.pkg.tar.zst` from the [release](https://github.com/Balsammist/mostik-gui/releases/tag/v0.1.0), then run:
+Download `mostik-gui-0.2.2-1-x86_64.pkg.tar.zst` from the [release](https://github.com/Balsammist/mostik-gui/releases/tag/v0.2.2), then run:
 
 ```sh
-sudo pacman -U ./mostik-gui-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./mostik-gui-0.2.2-1-x86_64.pkg.tar.zst
 ```
 
 Open **Mostik** from the application menu. Install FFmpeg for camera QR scanning (`sudo pacman -S ffmpeg`). The package targets Arch Linux x86_64. It depends on system Tor and includes a verified Lyrebird executable. Mostik runs its own Tor instance.
 
-## Connect
+## Settings and connection
 
-1. Fetch WebTunnel bridges, paste bridge lines, or import a QR code from an image or the camera.
-2. Select **Connect**. **Bridge list** shows the active set, route, and what Tor has observed about each bridge. Manual and fetched sets are stored separately.
-3. In Throne or another client, configure SOCKS5 at `127.0.0.1:9050` for TCP. To use a different port, run `mostik-gui --port 9051`. Pass destination hostnames through SOCKS5.
+**Settings** includes Russian and English, the local SOCKS5 port (9050 by default), the bridge request country (RU by default), and startup connection. Mostik stores settings in the private `${XDG_STATE_HOME:-$HOME/.local/state}/mostik-gui` directory. The `--port`, `--country`, `--mode` and `--connect` flags override settings for the current launch.
 
-Mostik checks Tor egress through SOCKS5 every 15 seconds. After a failure, it asks Tor for fresh circuits before restarting the process. After a network outage, checks resume when a route returns. The **Log** shows connection and recovery events.
+Choose **Automatic**, **Manual bridges**, **Fetched bridges**, **Direct Tor**, **Snowflake**, **obfs4**, or **Meek** from **Connection method**. Automatic mode tries saved bridges, asks Tor Project for bridges and falls back to bundled transports. Select Direct Tor explicitly if you want to connect without bridges.
 
-Automatic bridge retrieval uses Tor Project's Moat service. The default country is Russia. Use `--country` to select another country. Set `MOSTIK_FALLBACK_SOCKS=127.0.0.1:PORT` to provide a local fallback proxy for WebTunnel.
+In **Manage bridges**, enable or disable individual bridges, remove entries, or edit the lists as text. The page shows the current source, route, and bridge observations from Tor. **Fetch more** asks Tor Project for bridges of the selected transport and appends new lines while the current session continues. Mostik tries HTTPS and can use Moat through bundled Lyrebird without an external VPN. If only Telegram is available, open the official bot from the bridge page and import its reply. Mostik saves fetched bridges before testing them. Tor Project may return entries already in the list. Use **Use manual bridges** or **Use fetched bridges** to apply changes. You can also paste bridge lines or import a QR code from an image or camera. Mostik accepts WebTunnel, obfs4, Snowflake, Meek, and plain Tor bridge lines.
+
+Set Throne or another client to SOCKS5 `127.0.0.1:9050`, or use the port shown in Settings. Pass hostnames through SOCKS5 for name resolution. Mostik checks SOCKS5 egress every 15 seconds and attempts to recover a dropped connection. See **Log** for diagnostic messages. Mostik listens on local SOCKS5. Settings remain available while connected, and port changes take effect on the next connection.
 
 ## Build from source
 

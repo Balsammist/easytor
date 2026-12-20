@@ -84,7 +84,7 @@ class Integration(unittest.TestCase):
             kind, payload, data = data[:1], data[5:5 + length], data[5 + length:]
             self.assertEqual(len(payload), length)
             if kind == b"F":
-                self.assertEqual(length, 640 * 480 * 3)
+                self.assertEqual(length, 1920 * 1080 * 3)
                 previews += 1
             else:
                 self.assertEqual(kind, b"B")
@@ -176,20 +176,27 @@ print('{{"IsTor": true}}', end='')
             time.sleep(.08)
         self.fail("SOCKS watchdog did not replace the live Tor process")
 
-    def start_mock(self, arguments, env=None, tor_script=MOCK):
+    def start_mock(self, arguments, env=None, tor_script=MOCK, *, state_files=None, presets=None, use_saved_port=False):
         tor = self.root / "bundle" / "tor"
         transport = tor / "pluggable_transports"
         transport.mkdir(parents=True)
         for path, contents in ((tor / "tor", tor_script), (transport / "lyrebird", "#!/bin/sh\nexit 0\n")):
             path.write_text(contents)
             path.chmod(0o700)
+        if presets:
+            (transport / "pt_config.json").write_text(json.dumps({"bridges": presets}))
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
         self.assertNotEqual(port, 9050)
         state = self.root / "state"
-        command = [ROOT / "mostik-gui", "--headless", "--state", state,
-                   "--bundle", tor.parent, "--port", str(port)]
+        command = [ROOT / "mostik-gui", "--headless", "--state", state, "--bundle", tor.parent]
+        if not use_saved_port:
+            command.extend(["--port", str(port)])
+        if state_files:
+            state.mkdir(mode=0o700)
+            for name, contents in state_files.items():
+                (state / name).write_text(contents.replace("%PORT%", str(port)))
         proc = subprocess.Popen(command + arguments, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_process, proc)
         return proc, port, state, command
@@ -248,23 +255,26 @@ print('{{"IsTor": true}}', end='')
             time.sleep(.05)
         self.assertTrue(path.exists(), f"Missing {path.name}")
 
-    def test_direct_bootstrap_stall_switches_to_local_proxy(self):
-        check = """if 'HTTPSProxy 127.0.0.1:28080' not in config:
-    print("[notice] Bootstrapped 30% (loading): stalled", flush=True)
-    import time
-    time.sleep(20)
-"""
-        mock = MOCK.replace('with socket.socket() as sock:', check + 'with socket.socket() as sock:')
-        env = dict(os.environ, https_proxy="http://127.0.0.1:28080")
-        env.pop("MOSTIK_UPSTREAM_SOCKS", None)
-        process, port, state, _ = self.start_mock(
-            ["--qr-file", self.image, "--bootstrap-stall", "1"], env=env, tor_script=mock)
+    def test_tor_ignores_legacy_proxy_environment(self):
+        env = dict(os.environ, https_proxy="http://127.0.0.1:28080",
+                   MOSTIK_FALLBACK_SOCKS="127.0.0.1:28081",
+                   MOSTIK_UPSTREAM_SOCKS="127.0.0.1:28082")
+        mock = MOCK.replace('config = pathlib.Path', 'assert "https_proxy" not in os.environ\nconfig = pathlib.Path')
+        process, port, state, _ = self.start_mock(["--qr-file", self.image], env=env, tor_script=mock)
         self.wait_online(process)
         self.assert_socks(port)
-        self.assertIn("HTTPSProxy 127.0.0.1:28080", (state / "torrc").read_text())
-        self.assertEqual((state / "bridges").read_text(), "manual\n" + BRIDGE + "\n")
+        torrc = (state / "torrc").read_text()
+        self.assertNotIn("HTTPSProxy", torrc)
+        self.assertNotIn("Socks5Proxy", torrc)
 
-    def test_automatic_fetch_only_saves_verified_bridges(self):
+    def test_qr_skips_broken_bridge_in_export(self):
+        second = BRIDGE.replace("/bridge", "/other")
+        broken = BRIDGE[:BRIDGE.index("url=")] + "url= ver=0.0.1"
+        subprocess.run(["qrencode", "-o", self.image, json.dumps([BRIDGE, broken, second])], check=True)
+        result = subprocess.run([ROOT / "mostik-qr", "image", self.image], capture_output=True, check=True)
+        self.assertEqual(result.stdout.decode(), f"{BRIDGE}\n{second}\n")
+
+    def test_automatic_fetch_saves_bridges_before_verification(self):
         curl = self.root / "curl"
         saved = self.root / "state" / "bridges"
         permit = self.root / "allow-probe"
@@ -286,19 +296,58 @@ else:
         process, port, state, _ = self.start_mock([], env=env)
         self.wait_online(process)
         self.assert_socks(port)
-        verified = state / "bridges-auto"
-        self.assertFalse(verified.exists())
+        fetched = state / "bridges-auto"
+        self.assertFalse(permit.exists())
+        self.assertEqual(fetched.read_text(), "automatic\n" + BRIDGE + "\n")
+        self.assertEqual(fetched.stat().st_mode & 0o777, 0o600)
         self.assertEqual(saved.read_text(), manual)
         permit.touch()
-        self.wait_for_file(verified)
-        self.assertEqual(verified.read_text(), "automatic\n" + BRIDGE + "\n")
-        self.assertEqual(saved.read_text(), manual)
         curl.write_text("#!/bin/sh\nexit 22\n")
         original = int((state / "mock-pid").read_text())
         os.kill(original, signal.SIGKILL)
         self.wait_online(process)
         self.assert_socks(port)
         self.assertIn(BRIDGE, (state / "torrc").read_text())
+
+    def test_selected_list_filters_disabled_bridge_and_uses_saved_port(self):
+        import hashlib
+        disabled = BRIDGE.replace("/bridge", "/excluded")
+        key = hashlib.sha256(disabled.encode()).hexdigest()
+        process, port, state, _ = self.start_mock([], use_saved_port=True, state_files={
+            "settings.ini": "[Settings]\nport=%PORT%\nmethod=fetched\n",
+            "bridges-auto": f"automatic\n{disabled}\n{BRIDGE}\n",
+            "disabled-bridges.ini": f"[fetched]\n{key}=true\n",
+        })
+        self.wait_online(process)
+        self.assert_socks(port)
+        torrc = (state / "torrc").read_text()
+        self.assertIn(f"Bridge {BRIDGE}\n", torrc)
+        self.assertNotIn(disabled, torrc)
+
+    def test_direct_mode_has_no_bridge_or_transport(self):
+        mock = MOCK.replace('assert len(re.findall(r"^Bridge webtunnel ", config, re.M)) == 1',
+                            'assert "UseBridges 0\\n" in config and "ClientTransportPlugin" not in config')
+        process, port, _, _ = self.start_mock(["--mode", "direct"], tor_script=mock)
+        self.wait_online(process)
+        self.assert_socks(port)
+
+    def test_smart_falls_back_to_bundled_snowflake(self):
+        snowflake = "snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://example.com/"
+        curl = self.root / "curl"
+        curl.write_text("#!/bin/sh\nexit 22\n")
+        curl.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"])
+        env.pop("MOSTIK_FALLBACK_SOCKS", None)
+        env.pop("MOSTIK_UPSTREAM_SOCKS", None)
+        for key in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(key, None)
+        mock = MOCK.replace('assert len(re.findall(r"^Bridge webtunnel ", config, re.M)) == 1',
+                            'assert "Bridge snowflake " in config')
+        process, port, state, _ = self.start_mock([], env=env, tor_script=mock, presets={"snowflake": [snowflake]},
+            state_files={"bridges": f"manual\n{BRIDGE}\n"})
+        self.wait_online(process)
+        self.assert_socks(port)
+        self.assertIn(f"Bridge {snowflake}\n", (state / "torrc").read_text())
 
 
 if __name__ == "__main__":

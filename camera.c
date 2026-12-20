@@ -1,4 +1,11 @@
 #include "camera.h"
+#include "camera-frame.h"
+#include "language.h"
+#include "bridges.h"
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 struct CameraScan {
     GtkWindow *window;
@@ -13,7 +20,50 @@ struct CameraScan {
     unsigned char header[5];
     guchar *payload;
     guint32 size;
+    int device_fd;
+    int sharpness, exposure_mode, exposure_time;
+    gboolean changed_sharpness, changed_exposure;
+    guint frames;
 };
+
+static gboolean read_control(int fd, guint32 id, int *value)
+{
+    struct v4l2_control control = { .id = id };
+    if (ioctl(fd, VIDIOC_G_CTRL, &control) < 0)
+        return FALSE;
+    *value = control.value;
+    return TRUE;
+}
+
+static gboolean set_control(int fd, guint32 id, int value)
+{
+    struct v4l2_control control = { .id = id, .value = value };
+    return ioctl(fd, VIDIOC_S_CTRL, &control) == 0;
+}
+
+static void restore_exposure(CameraScan *scan)
+{
+    if (!scan->changed_exposure)
+        return;
+    set_control(scan->device_fd, V4L2_CID_EXPOSURE_ABSOLUTE, scan->exposure_time);
+    set_control(scan->device_fd, V4L2_CID_EXPOSURE_AUTO, scan->exposure_mode);
+    scan->changed_exposure = FALSE;
+}
+
+static void try_short_exposure(CameraScan *scan)
+{
+    struct v4l2_queryctrl bounds = { .id = V4L2_CID_EXPOSURE_ABSOLUTE };
+    int fd = scan->device_fd;
+    if (!read_control(fd, V4L2_CID_EXPOSURE_AUTO, &scan->exposure_mode) ||
+        !read_control(fd, V4L2_CID_EXPOSURE_ABSOLUTE, &scan->exposure_time) ||
+        ioctl(fd, VIDIOC_QUERYCTRL, &bounds) < 0 ||
+        !set_control(fd, V4L2_CID_EXPOSURE_AUTO, V4L2_EXPOSURE_MANUAL))
+        return;
+    scan->changed_exposure = TRUE;
+    int exposure = CLAMP(100, bounds.minimum, bounds.maximum);
+    if (!set_control(fd, V4L2_CID_EXPOSURE_ABSOLUTE, exposure))
+        restore_exposure(scan);
+}
 
 static void read_header(CameraScan *scan);
 
@@ -36,6 +86,12 @@ static void camera_exit(GObject *source, GAsyncResult *result, gpointer data)
     CameraScan *scan = data;
     g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
     int status = g_subprocess_get_if_exited(scan->child) ? g_subprocess_get_exit_status(scan->child) : 2;
+    if (scan->device_fd >= 0) {
+        restore_exposure(scan);
+        if (scan->changed_sharpness)
+            set_control(scan->device_fd, V4L2_CID_SHARPNESS, scan->sharpness);
+        close(scan->device_fd);
+    }
     gtk_window_destroy(scan->window);
     scan->done(scan->data, scan->result, scan->cancelled, status);
     g_object_unref(scan->child);
@@ -55,10 +111,17 @@ static void read_packet(GObject *source, GAsyncResult *result, gpointer data)
         return;
     }
     if (scan->header[0] == 'F') {
+        if (scan->device_fd >= 0) {
+            scan->frames++;
+            if (scan->frames % 48 == 12)
+                try_short_exposure(scan);
+            else if (scan->frames % 48 == 36)
+                restore_exposure(scan);
+        }
         g_autoptr(GBytes) pixels = g_bytes_new_take(g_steal_pointer(&scan->payload), scan->size);
-        g_autoptr(GdkTexture) frame = gdk_memory_texture_new(640, 480, GDK_MEMORY_R8G8B8, pixels, 640 * 3);
+        g_autoptr(GdkTexture) frame = gdk_memory_texture_new(CAMERA_WIDTH, CAMERA_HEIGHT, GDK_MEMORY_R8G8B8, pixels, CAMERA_WIDTH * 3);
         gtk_picture_set_paintable(scan->picture, GDK_PAINTABLE(frame));
-        gtk_label_set_text(scan->status, "Fit the entire QR code in the frame.");
+        gtk_label_set_text(scan->status, tr("Fit the entire QR code in the frame."));
     } else {
         g_free(scan->result);
         scan->result = g_strndup((const char *)scan->payload, scan->size);
@@ -78,8 +141,8 @@ static void header_received(GObject *source, GAsyncResult *result, gpointer data
     guint32 network_size;
     memcpy(&network_size, scan->header + 1, 4);
     scan->size = GUINT32_FROM_BE(network_size);
-    gboolean frame = scan->header[0] == 'F' && scan->size == 640 * 480 * 3;
-    gboolean bridge = scan->header[0] == 'B' && scan->size > 0 && scan->size <= 32768;
+    gboolean frame = scan->header[0] == 'F' && scan->size == CAMERA_FRAME_SIZE;
+    gboolean bridge = scan->header[0] == 'B' && scan->size > 0 && scan->size <= BRIDGE_INPUT_LIMIT;
     if (length != sizeof scan->header || (!frame && !bridge) || scan->cancelled) {
         g_subprocess_force_exit(scan->child);
         g_subprocess_wait_async(scan->child, NULL, camera_exit, scan);
@@ -105,12 +168,21 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
     if (!child)
         return NULL;
     CameraScan *scan = g_new0(CameraScan, 1);
+    scan->device_fd = test ? -1 : open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (scan->device_fd >= 0) {
+        struct v4l2_queryctrl bounds = { .id = V4L2_CID_SHARPNESS };
+        if (ioctl(scan->device_fd, VIDIOC_QUERYCTRL, &bounds) == 0 &&
+            read_control(scan->device_fd, V4L2_CID_SHARPNESS, &scan->sharpness) &&
+            scan->sharpness > bounds.default_value) {
+            scan->changed_sharpness = set_control(scan->device_fd, V4L2_CID_SHARPNESS, bounds.default_value);
+        }
+    }
     scan->child = child;
     scan->stream = g_subprocess_get_stdout_pipe(child);
     scan->data = data;
     scan->done = done;
     scan->window = GTK_WINDOW(gtk_window_new());
-    gtk_window_set_title(scan->window, "Camera · Mostik");
+    gtk_window_set_title(scan->window, tr("Camera · Mostik"));
     gtk_window_set_default_size(scan->window, 520, 460);
     gtk_window_set_transient_for(scan->window, parent);
     gtk_window_set_modal(scan->window, TRUE);
@@ -119,7 +191,7 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
     GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
     gtk_widget_add_css_class(GTK_WIDGET(body), "body");
     gtk_window_set_child(scan->window, GTK_WIDGET(body));
-    scan->status = GTK_LABEL(gtk_label_new("Starting camera…"));
+    scan->status = GTK_LABEL(gtk_label_new(tr("Starting camera…")));
     gtk_label_set_wrap(scan->status, TRUE);
     gtk_box_append(body, GTK_WIDGET(scan->status));
     scan->picture = GTK_PICTURE(gtk_picture_new());
@@ -127,7 +199,7 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
     gtk_widget_set_size_request(GTK_WIDGET(scan->picture), 320, 240);
     gtk_widget_set_vexpand(GTK_WIDGET(scan->picture), TRUE);
     gtk_box_append(body, GTK_WIDGET(scan->picture));
-    GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget *cancel = gtk_button_new_with_label(tr("Cancel"));
     gtk_widget_add_css_class(cancel, "outlined");
     gtk_box_append(body, cancel);
     g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(camera_scan_cancel), scan);

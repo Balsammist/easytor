@@ -1,7 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Mostik
-Comment=Connect to Tor through WebTunnel bridges
+Comment=Connect to Tor and manage bridges
+Comment[ru]=Подключение к Tor и управление мостами
 Exec=mostik-gui
 TryExec=mostik-gui
 Icon=network-vpn

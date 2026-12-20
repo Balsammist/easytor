@@ -1,3 +1,25 @@
+# Mostik GUI 0.2.2
+
+- Import valid bridge lines from QR codes containing a mix of valid and incomplete entries.
+- Capture higher-resolution camera frames for QR decoding.
+- Open Settings while Tor runs. Port changes take effect on the next connection.
+- Expose local SOCKS5 without an upstream proxy or system-wide routing changes.
+- Request bridges over HTTPS or through the Tor Project Moat transport. Open the official Telegram bot from the bridge page.
+
+# Mostik GUI 0.2.1
+
+- Redesigned the connection and bridge management screens with Material 3 color and typography roles.
+- Import bridge QR codes from an image or camera while Tor is connected. Imported bridges are saved for a future connection.
+- Disable the upstream proxy in Settings when your local proxy uses Mostik as its own SOCKS5 server.
+- Keep routine successful probes in the status display and reserve log entries for connection changes.
+
+# Mostik GUI 0.2.0
+
+- English and Russian UI, with a saved SOCKS5 port, bridge request country, and startup connection preference.
+- Bridge lists support adding, editing, removing, and toggling individual bridges. Requests append new entries and can run while connected.
+- Choose automatic selection, either saved list, direct Tor, Snowflake, obfs4, or Meek.
+- Existing Mostik state and the original manual and automatic bridge files are supported.
+
 # Mostik GUI 0.1.0
 
 First public release for Arch Linux x86_64. Mostik runs Tor with WebTunnel bridges and exposes a local SOCKS5 proxy.
