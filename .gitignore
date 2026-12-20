@@ -1,0 +1,9 @@
+/mostik-gui
+/mostik-qr
+/test-bridges
+/*.o
+/__pycache__/
+/bundle/
+/pkg/
+/src/
+*.pkg.tar.*

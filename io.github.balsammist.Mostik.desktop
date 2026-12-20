@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Mostik
+Comment=Connect to Tor through WebTunnel bridges
+Exec=mostik-gui
+TryExec=mostik-gui
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+Keywords=Tor;WebTunnel;SOCKS5;Proxy;

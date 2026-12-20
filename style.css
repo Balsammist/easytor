@@ -1,0 +1,78 @@
+/* Material 3 color roles, a dark scheme. */
+@define-color surface #141218;
+@define-color surface_container #211f26;
+@define-color surface_high #2b2930;
+@define-color on_surface #e6e1e9;
+@define-color on_surface_variant #cac4d0;
+@define-color primary #d0bcff;
+@define-color on_primary #381e72;
+@define-color outline #958e9d;
+
+window.mostik-gui {
+    background-color: @surface;
+    color: @on_surface;
+    font-family: "Roboto", "Noto Sans", sans-serif;
+    font-size: 14px;
+}
+.mostik-gui .body { padding: 22px 24px; }
+.mostik-gui .headline { font-size: 28px; font-weight: 400; }
+.mostik-gui .connection {
+    background-color: @surface_container;
+    border-radius: 24px;
+    padding: 20px;
+}
+.mostik-gui .state { font-size: 22px; }
+.mostik-gui .endpoint { color: @on_surface_variant; font-family: monospace; }
+.mostik-gui .section { font-size: 16px; font-weight: 500; }
+.mostik-gui button {
+    background-image: none;
+    box-shadow: none;
+    text-shadow: none;
+    border: 1px solid transparent;
+    border-radius: 100px;
+    min-height: 40px;
+    padding: 0 15px;
+    color: @primary;
+    background-color: transparent;
+    font-weight: 500;
+}
+.mostik-gui button.filled { background-color: @primary; color: @on_primary; }
+.mostik-gui button.outlined { border-color: @outline; }
+.mostik-gui button:hover { background-color: alpha(@primary, 0.08); }
+.mostik-gui button:active { background-color: alpha(@primary, 0.12); }
+.mostik-gui button.filled:hover { background-color: mix(@primary, @on_primary, 0.08); }
+.mostik-gui button.filled:active { background-color: mix(@primary, @on_primary, 0.12); }
+.mostik-gui button:focus-visible { outline: 2px solid @primary; outline-offset: 3px; }
+.mostik-gui button:disabled { color: alpha(@on_surface, 0.38); }
+.mostik-gui button.outlined:disabled { border-color: alpha(@on_surface, 0.12); }
+.mostik-gui button.filled:disabled { background-color: alpha(@on_surface, 0.12); }
+.mostik-gui progressbar trough {
+    min-height: 4px;
+    background-color: @surface_high;
+    border-radius: 100px;
+    border: none;
+}
+.mostik-gui progressbar progress {
+    min-height: 4px;
+    background-color: @primary;
+    border-radius: 100px;
+    border: none;
+}
+.mostik-gui .muted { color: @on_surface_variant; font-size: 13px; }
+.mostik-gui .error { color: #ffb4ab; }
+.mostik-gui .text-panel {
+    border: 1px solid @outline;
+    border-radius: 12px;
+    background-color: @surface_container;
+}
+.mostik-gui .text-panel textview, .mostik-gui .text-panel text {
+    background-color: @surface_container;
+    color: @on_surface;
+}
+.mostik-gui .text-panel:focus-within { outline: 2px solid @primary; }
+.mostik-gui .bridge-list {
+    background-color: @surface_container;
+    border-radius: 16px;
+    padding: 14px;
+}
+.mostik-gui .bridge-rows { color: @on_surface; }
