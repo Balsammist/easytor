@@ -1,0 +1,32 @@
+name: Windows portable preview
+
+on:
+  push:
+    tags:
+      - "windows-preview-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+      - name: Build and verify the archive
+        run: bash windows-prototype/package-portable.sh dist/Mostik-Windows-x64-Portable.zip
+      - name: Publish the preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --verify-tag --prerelease --latest=false \
+            --title "Mostik Windows x64 Portable ${RELEASE_TAG#windows-preview-}" \
+            --notes-file windows-prototype/RELEASE.md \
+            dist/Mostik-Windows-x64-Portable.zip dist/SHA256SUMS
