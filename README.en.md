@@ -6,10 +6,10 @@ Mostik GUI connects to Tor and exposes a local SOCKS5 proxy. It is the GTK 4 des
 
 ## Install on Arch Linux
 
-Download `mostik-gui-0.2.2-1-x86_64.pkg.tar.zst` from the [release](https://github.com/Balsammist/mostik-gui/releases/tag/v0.2.2), then run:
+Download `mostik-gui-0.1.0-1-x86_64.pkg.tar.zst` from the [release](https://github.com/Balsammist/mostik-gui/releases/tag/v0.1.0), then run:
 
 ```sh
-sudo pacman -U ./mostik-gui-0.2.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./mostik-gui-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
 Open **Mostik** from the application menu. Install FFmpeg for camera QR scanning (`sudo pacman -S ffmpeg`). The package targets Arch Linux x86_64. It depends on system Tor and includes a verified Lyrebird executable. Mostik runs its own Tor instance.
@@ -23,6 +23,8 @@ Choose **Automatic**, **Manual bridges**, **Fetched bridges**, **Direct Tor**, *
 In **Manage bridges**, enable or disable individual bridges, remove entries, or edit the lists as text. The page shows the current source, route, and bridge observations from Tor. **Fetch more** asks Tor Project for bridges of the selected transport and appends new lines while the current session continues. Mostik tries HTTPS and can use Moat through bundled Lyrebird without an external VPN. If only Telegram is available, open the official bot from the bridge page and import its reply. Mostik saves fetched bridges before testing them. Tor Project may return entries already in the list. Use **Use manual bridges** or **Use fetched bridges** to apply changes. You can also paste bridge lines or import a QR code from an image or camera. Mostik accepts WebTunnel, obfs4, Snowflake, Meek, and plain Tor bridge lines.
 
 Set Throne or another client to SOCKS5 `127.0.0.1:9050`, or use the port shown in Settings. Pass hostnames through SOCKS5 for name resolution. Mostik checks SOCKS5 egress every 15 seconds and attempts to recover a dropped connection. See **Log** for diagnostic messages. Mostik listens on local SOCKS5. Settings remain available while connected, and port changes take effect on the next connection.
+
+In **Settings → Discord integration**, Mostik detects native Discord and Vesktop launchers. Install the integration once and use the usual application menu entry or Discord link. It starts Mostik if needed and waits for the current SOCKS5 port. Chat uses Tor; voice connects directly. Quit an already running Discord from the tray before the first integrated launch. An existing login autostart entry uses Mostik as well. Remove the integration in Settings to restore the original entries.
 
 ## Build from source
 

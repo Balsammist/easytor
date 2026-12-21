@@ -2,6 +2,7 @@
 #include "tor-control.h"
 #include "camera.h"
 #include "language.h"
+#include "discord.h"
 #include <gtk/gtk.h>
 #include <glib-unix.h>
 #include <glib/gstdio.h>
@@ -55,7 +56,7 @@ typedef struct {
     GSubprocess *tor, *helper, *catalog_fetch, *probe, *probe_owner, *qr_reader;
     GCancellable *image_dialog;
     GDataInputStream *output;
-    char *home, *prefix, *bundle, *state, *saved, *auto_saved, *config, *device, *country, *qr_file;
+    char *self, *home, *prefix, *bundle, *state, *saved, *auto_saved, *config, *device, *country, *qr_file;
     char *active_bridges, *status_message;
     gboolean verify_bridges;
     gint bootstrap_stall;
@@ -2053,6 +2054,94 @@ static gboolean country_valid(const char *country)
     return country && strlen(country) == 2 && g_ascii_islower(country[0]) && g_ascii_islower(country[1]);
 }
 
+static void connection_method(GDBusConnection *bus, const char *sender, const char *path,
+                              const char *interface, const char *method, GVariant *parameters,
+                              GDBusMethodInvocation *invocation, gpointer data)
+{
+    (void)bus;
+    (void)sender;
+    (void)path;
+    (void)interface;
+    (void)parameters;
+    App *app = data;
+    if (g_str_equal(method, "Connect") && !app->quitting && app->phase == IDLE)
+        connect_selected(app, app->mode);
+    int port = app->phase == ONLINE ? app->port : app->phase == IDLE ? -1 : 0;
+    g_dbus_method_invocation_return_value(invocation, g_variant_new("(i)", port));
+}
+
+static guint register_connection(App *app, GDBusConnection *bus, guint *object)
+{
+    if (!bus)
+        return 0;
+    static const GDBusInterfaceVTable methods = { .method_call = connection_method };
+    g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(
+        "<node><interface name='io.github.balsammist.Mostik.Connection'>"
+        "<method name='Connect'><arg type='i' direction='out'/></method>"
+        "<method name='GetPort'><arg type='i' direction='out'/></method>"
+        "</interface></node>", NULL);
+    *object = g_dbus_connection_register_object(bus, "/io/github/balsammist/Mostik/Connection",
+                                                node->interfaces[0], &methods, app, NULL, NULL);
+    if (!*object)
+        return 0;
+    g_autofree char *name = discord_bus_name(app->state);
+    return g_bus_own_name_on_connection(bus, name, G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
+}
+
+typedef struct {
+    App *app;
+    GtkBox *rows;
+    GtkLabel *status;
+} DiscordSettings;
+
+static void discord_settings_refresh(DiscordSettings *settings);
+
+static void discord_settings_action(GtkButton *button, gpointer data)
+{
+    DiscordSettings *settings = data;
+    App *app = settings->app;
+    DiscordClient *client = g_object_get_data(G_OBJECT(button), "discord-client");
+    gboolean install = !client->installed;
+    g_autoptr(GError) error = NULL;
+    gtk_widget_set_visible(GTK_WIDGET(settings->status), TRUE);
+    if (!discord_set_installed(client, app->state, app->self, install, &error)) {
+        gtk_label_set_text(settings->status, error->message);
+        return;
+    }
+    discord_settings_refresh(settings);
+    gtk_label_set_text(settings->status, tr(install ?
+        "Integration installed. Open Discord from its usual launcher." : "Discord integration removed."));
+}
+
+static void discord_settings_refresh(DiscordSettings *settings)
+{
+    GtkWidget *child;
+    while ((child = gtk_widget_get_first_child(GTK_WIDGET(settings->rows))))
+        gtk_box_remove(settings->rows, child);
+    g_autoptr(GPtrArray) clients = discord_detect(settings->app->state);
+    g_autofree char *library = find_asset(settings->app, "lib", "libdiscordbypass.so");
+    gboolean available = g_file_test(library, G_FILE_TEST_IS_REGULAR);
+    if (!available)
+        label(settings->rows, "Discord integration component is missing.", "muted");
+    if (!clients->len)
+        label(settings->rows, "No supported native Discord client found.", "muted");
+    for (guint i = 0; i < clients->len; i++) {
+        DiscordClient *client = g_ptr_array_index(clients, i);
+        if (!client->installed && !available)
+            continue;
+        GtkBox *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+        gtk_box_append(settings->rows, GTK_WIDGET(row));
+        GtkWidget *name = label(row, client->name, "section");
+        gtk_widget_set_hexpand(name, TRUE);
+        GtkWidget *action = button(client->installed ? "Remove integration" : "Install integration",
+                                   "outlined", row, NULL, settings->app);
+        g_object_set_data(G_OBJECT(action), "discord-client", client);
+        g_signal_connect(action, "clicked", G_CALLBACK(discord_settings_action), settings);
+    }
+    g_object_set_data_full(G_OBJECT(settings->rows), "discord-clients",
+                           g_steal_pointer(&clients), (GDestroyNotify)g_ptr_array_unref);
+}
+
 typedef struct {
     GtkDropDown *language;
     GtkSpinButton *port;
@@ -2168,6 +2257,16 @@ static void settings_clicked(GtkButton *trigger, gpointer data)
     gtk_accessible_update_relation(GTK_ACCESSIBLE(form->autoconnect), GTK_ACCESSIBLE_RELATION_LABELLED_BY,
         startup_label, NULL, -1);
     gtk_box_append(startup, GTK_WIDGET(form->autoconnect));
+    label(body, "Discord integration", "section");
+    label(body, "Chat through Tor · voice connects directly", "muted");
+    DiscordSettings *discord = g_new0(DiscordSettings, 1);
+    g_object_set_data_full(G_OBJECT(window), "discord-settings", discord, g_free);
+    discord->app = app;
+    discord->rows = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 6));
+    gtk_box_append(body, GTK_WIDGET(discord->rows));
+    discord->status = GTK_LABEL(label(body, "", "muted"));
+    gtk_widget_set_visible(GTK_WIDGET(discord->status), FALSE);
+    discord_settings_refresh(discord);
     form->status = GTK_LABEL(label(body, "", "error"));
     GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
     gtk_box_append(body, GTK_WIDGET(actions));
@@ -2181,6 +2280,7 @@ int main(int argc, char **argv)
 {
     gboolean print_version = FALSE;
     g_autofree char *mode_override = NULL;
+    g_autofree char *discord_client = NULL;
     App app = { .port = 9050, .port_override = G_MININT, .lock = -1, .check_interval = 15, .bootstrap_stall = 25 };
     GOptionEntry flags[] = {
         { "version", 0, 0, G_OPTION_ARG_NONE, &print_version, "Print the application version", NULL },
@@ -2194,13 +2294,14 @@ int main(int argc, char **argv)
         { "camera", 0, 0, G_OPTION_ARG_FILENAME, &app.device, "V4L2 camera", "DEVICE" },
         { "qr-file", 0, 0, G_OPTION_ARG_FILENAME, &app.qr_file, "Import a QR image at startup", "FILE" },
         { "connect", 0, 0, G_OPTION_ARG_NONE, &app.autoconnect, "Connect when the window opens", NULL },
+        { "discord-client", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_STRING, &discord_client, NULL, NULL },
         { "headless", 0, 0, G_OPTION_ARG_NONE, &app.headless, "Connect without a window", NULL },
         {0}
     };
     g_autoptr(GOptionContext) options = g_option_context_new(NULL);
     g_option_context_add_main_entries(options, flags, NULL);
     g_autoptr(GError) error = NULL;
-    if (!g_option_context_parse(options, &argc, &argv, &error) || argc != 1 ||
+    if (!g_option_context_parse(options, &argc, &argv, &error) || (argc != 1 && !discord_client) ||
         (app.port_override != G_MININT && (app.port_override < 1 || app.port_override > 65535)) || app.check_interval < 1 || app.check_interval > 3600 || app.bootstrap_stall < 1 || app.bootstrap_stall > 90 ||
         (app.country && !country_valid(app.country)) ||
         (mode_override && !g_strv_contains(mode_ids, mode_override))) {
@@ -2214,7 +2315,10 @@ int main(int argc, char **argv)
     if (app.port_override == G_MININT)
         app.port_override = 0;
     g_autofree char *binary = g_file_read_link("/proc/self/exe", NULL);
-    app.home = g_path_get_dirname(binary ? binary : argv[0]);
+    app.self = strchr(argv[0], '/') ? g_canonicalize_filename(argv[0], NULL) : g_find_program_in_path(argv[0]);
+    if (!app.self)
+        app.self = g_strdup(binary ? binary : argv[0]);
+    app.home = g_path_get_dirname(binary ? binary : app.self);
     app.prefix = g_path_get_dirname(app.home);
     if (app.bundle) {
         char *absolute = g_canonicalize_filename(app.bundle, NULL);
@@ -2232,6 +2336,21 @@ int main(int argc, char **argv)
         app.state = absolute;
     } else {
         app.state = g_build_filename(g_get_user_state_dir(), "mostik-gui", NULL);
+    }
+    if (discord_client) {
+        g_autofree char *settings_path = g_build_filename(app.state, "settings.ini", NULL);
+        g_autoptr(GKeyFile) settings = g_key_file_new();
+        g_key_file_load_from_file(settings, settings_path, G_KEY_FILE_NONE, NULL);
+        g_autofree char *language = g_key_file_get_string(settings, "Settings", "language", NULL);
+        set_russian(!g_strcmp0(language, "ru"));
+        g_autofree char *library = find_asset(&app, "lib", "libdiscordbypass.so");
+        int result = discord_launch(discord_client, app.state, app.self, library, argv + 1);
+        g_free(app.state);
+        g_free(app.bundle);
+        g_free(app.self);
+        g_free(app.home);
+        g_free(app.prefix);
+        return result;
     }
     if (!app.device)
         app.device = g_strdup("/dev/video0");
@@ -2290,6 +2409,9 @@ int main(int argc, char **argv)
     app.network_signal = g_signal_connect(app.network, "network-changed", G_CALLBACK(network_changed), &app);
     guint term = g_unix_signal_add(SIGTERM, signal_exit, &app);
     guint interrupt = g_unix_signal_add(SIGINT, signal_exit, &app);
+    g_autoptr(GDBusConnection) session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    guint connection_object = 0;
+    guint connection_owner = register_connection(&app, session_bus, &connection_object);
     if (app.headless) {
         app.loop = g_main_loop_new(NULL, FALSE);
         if (app.qr_file) {
@@ -2310,10 +2432,15 @@ int main(int argc, char **argv)
         g_application_run(G_APPLICATION(app.gui), 1, argv);
         g_object_unref(app.gui);
     }
+    if (connection_owner)
+        g_bus_unown_name(connection_owner);
+    if (connection_object)
+        g_dbus_connection_unregister_object(session_bus, connection_object);
     g_source_remove(term);
     g_source_remove(interrupt);
     g_signal_handler_disconnect(app.network, app.network_signal);
     close(app.lock);
+    g_free(app.self);
     g_free(app.home);
     g_free(app.prefix);
     g_free(app.bundle);

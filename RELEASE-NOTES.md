@@ -1,3 +1,8 @@
+# Mostik GUI 0.2.3
+
+- Detect native Discord and Vesktop clients in Settings and install a reversible per-user launcher integration.
+- Start Mostik from the normal Discord launcher when needed and use its current SOCKS5 port for chat. Voice connects directly using the bundled Linux voice integration.
+
 # Mostik GUI 0.2.2
 
 - Import valid bridge lines from QR codes containing a mix of valid and incomplete entries.
