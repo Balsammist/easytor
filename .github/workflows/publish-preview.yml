@@ -1,0 +1,34 @@
+name: Publish Mostik 0.2.4 preview
+
+on:
+  push:
+    branches: [publish/windows-preview-v0.2.4]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mostik-windows-preview-v0.2.4
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: windows-preview-v0.2.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and publish release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd assets && sha256sum --check SHA256SUMS && unzip -tq Mostik-Windows-x64-Portable.zip)
+          gh release create "$RELEASE_TAG" --verify-tag --draft --prerelease \
+            --title 'Mostik GUI 0.2.4 preview' --notes-file RELEASE.md assets/*
+          mkdir downloaded
+          gh release download "$RELEASE_TAG" --dir downloaded
+          cmp assets/SHA256SUMS downloaded/SHA256SUMS
+          (cd downloaded && sha256sum --check SHA256SUMS)
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease
+          gh release view "$RELEASE_TAG" --json url,isDraft,isPrerelease,assets
