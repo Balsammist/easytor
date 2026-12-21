@@ -131,7 +131,7 @@ static void add_log(App *app, const char *scope, const char *message)
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     g_autofree char *time = g_date_time_format(now, "%H:%M:%S");
     char *line = g_strdup_printf("%s  %s  %s\n", time, tr(scope), tr(message));
-    if (app->headless && app->verbose)
+    if (app->verbose)
         g_printerr("%s", line);
     g_queue_push_tail(&app->log, line);
     gboolean trim = g_queue_get_length(&app->log) > 400;
@@ -2639,7 +2639,7 @@ int main(int argc, char **argv)
         { "discord-client", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_STRING, &discord_client, NULL, NULL },
 #endif
         { "headless", 0, 0, G_OPTION_ARG_NONE, &app.headless, "Connect without a window", NULL },
-        { "verbose", 0, 0, G_OPTION_ARG_NONE, &app.verbose, "Print the journal in headless mode", NULL },
+        { "verbose", 0, 0, G_OPTION_ARG_NONE, &app.verbose, "Print the journal to stderr", NULL },
         {0}
     };
     g_autoptr(GOptionContext) options = g_option_context_new(NULL);
@@ -2810,9 +2810,21 @@ int main(int argc, char **argv)
             g_main_loop_run(app.loop);
         g_main_loop_unref(app.loop);
     } else {
-#ifndef G_OS_WIN32
-        g_setenv("GSK_RENDERER", "cairo", FALSE);
+#ifdef G_OS_WIN32
+        g_autofree char *fonts = g_build_filename(app.home, "etc", "fonts", "fonts.conf", NULL);
+        if (app.qr_file) {
+            char *absolute = g_canonicalize_filename(app.qr_file, NULL);
+            g_free(app.qr_file);
+            app.qr_file = absolute;
+        }
+        /* The Windows Fontconfig build opens its config through narrow file APIs. */
+        if (g_file_test(fonts, G_FILE_TEST_IS_REGULAR) && g_chdir(app.home) == 0) {
+            g_setenv("FONTCONFIG_PATH", "etc/fonts", FALSE);
+            g_setenv("FONTCONFIG_FILE", "fonts.conf", FALSE);
+            g_setenv("PANGOCAIRO_BACKEND", "fc", FALSE);
+        }
 #endif
+        g_setenv("GSK_RENDERER", "cairo", FALSE);
         app.gui = gtk_application_new("io.github.balsammist.Mostik", G_APPLICATION_NON_UNIQUE);
         g_signal_connect(app.gui, "activate", G_CALLBACK(activate), &app);
         g_application_run(G_APPLICATION(app.gui), 1, argv);

@@ -104,6 +104,7 @@ def main():
             runtime_dir = ucrt / "share" / name
             if runtime_dir.is_dir():
                 shutil.copytree(runtime_dir, root / "share" / name, dirs_exist_ok=True)
+        shutil.copytree(ucrt / "etc/fonts", root / "etc/fonts")
         schemas = root / "share/glib-2.0/schemas"
         subprocess.run([args.schema_tool, str(schemas)], check=True)
         (root / "TOR-VERSION.txt").write_text(
