@@ -9,3 +9,10 @@
 *.pkg.tar.*
 
 mostik-moat
+
+/Mostik.exe
+/mostik-*.exe
+/test-bridges.exe
+/qr-bridges-win.o
+/test-windows-fixture.exe
+/libdiscordbypass.so

@@ -2,18 +2,29 @@
 #include "tor-control.h"
 #include "camera.h"
 #include "language.h"
-#include "discord.h"
 #include <gtk/gtk.h>
+#include "windows-platform.h"
+#ifdef G_OS_WIN32
+#include <glib/gwin32.h>
+#include <process.h>
+#define EXE ".exe"
+#define TOR_TRANSPORT "pluggable_transports/lyrebird.exe"
+#define NULL_DEVICE "NUL"
+#else
+#include "discord.h"
 #include <glib-unix.h>
-#include <glib/gstdio.h>
-#include <errno.h>
 #include <fcntl.h>
-#include <json-glib/json-glib.h>
-#include <signal.h>
-#include <stdio.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#define EXE ""
+#define NULL_DEVICE "/dev/null"
+#endif
+#include <glib/gstdio.h>
+#include <errno.h>
+#include <json-glib/json-glib.h>
+#include <signal.h>
+#include <stdio.h>
 
 typedef enum { IDLE, FETCH, QR, STARTING, ONLINE, STOPPING, RETRY, WAIT_NET } Phase;
 typedef enum {
@@ -61,9 +72,17 @@ typedef struct {
     gboolean verify_bridges;
     gint bootstrap_stall;
     gint64 bootstrap_started, bootstrap_progress;
-    int port, configured_port, lock, attempt, bridge_count, check_interval, misses;
-    gboolean restarted_for_health, probe_reported;
-    guint health_timer;
+    int port, configured_port, attempt, bridge_count, check_interval, misses;
+#ifdef G_OS_WIN32
+    gpointer lock;
+    WindowsNetwork *route_watch;
+    guint route_timer;
+    char *pending_client, *pending_proxy_template;
+#else
+    int lock;
+#endif
+    gboolean restarted_for_health, probe_reported, usable;
+    guint health_timer, network_probe;
     GNetworkMonitor *network;
     gulong network_signal;
     gboolean network_available, fetch_interrupted, want_fresh, terminating;
@@ -96,6 +115,14 @@ static void settings_clicked(GtkButton *button, gpointer data);
 static void change_source(App *app, BridgeChoice choice);
 static void update_catalog_actions(App *app);
 static void update_import_actions(App *app);
+#ifdef G_OS_WIN32
+static void windows_client_clicked(GtkButton *button, gpointer data);
+#endif
+static void probe_after_network_change(App *app);
+static char *curl_program(App *app);
+#ifdef G_OS_WIN32
+static void launch_pending_client(App *app);
+#endif
 static char *enabled_bridges(App *app, gboolean manual);
 
 static void add_log(App *app, const char *scope, const char *message)
@@ -181,7 +208,8 @@ static void sync_connection_widgets(App *app)
 {
     Phase phase = app->phase;
     gboolean idle = phase == IDLE;
-    gtk_label_set_text(GTK_LABEL(app->status), tr(app->status_message));
+    gtk_label_set_text(GTK_LABEL(app->status), tr(phase == ONLINE && !app->usable ?
+        "Checking SOCKS5…" : app->status_message));
     gtk_stack_set_visible_child_name(GTK_STACK(app->method_stack), idle ? "choice" : "active");
     gtk_label_set_text(GTK_LABEL(app->active_method), tr(mode_labels[app->current_mode]));
     update_catalog_actions(app);
@@ -202,6 +230,12 @@ static void display(App *app, Phase phase, const char *message)
     if (phase == IDLE)
         app->port = app->configured_port;
     update_endpoint(app);
+#ifdef G_OS_WIN32
+    if (phase == IDLE) {
+        g_clear_pointer(&app->pending_client, g_free);
+        g_clear_pointer(&app->pending_proxy_template, g_free);
+    }
+#endif
     g_free(app->status_message);
     app->status_message = g_strdup(message);
     add_log(app, "Application", message);
@@ -353,6 +387,15 @@ static void quit_if_done(App *app)
         g_main_loop_quit(app->loop);
 }
 
+static void terminate_tor(App *app)
+{
+#ifdef G_OS_WIN32
+    g_subprocess_force_exit(app->tor);
+#else
+    g_subprocess_send_signal(app->tor, SIGTERM);
+#endif
+}
+
 static gboolean kill_tor(gpointer data)
 {
     App *app = data;
@@ -365,6 +408,10 @@ static gboolean kill_tor(gpointer data)
 static void stop(App *app, gboolean quit)
 {
     app->wanted = FALSE;
+#ifdef G_OS_WIN32
+    g_clear_pointer(&app->pending_client, g_free);
+    g_clear_pointer(&app->pending_proxy_template, g_free);
+#endif
     app->resume_after_stop &= !quit;
     app->quitting |= quit;
     clear_timer(app);
@@ -377,7 +424,7 @@ static void stop(App *app, gboolean quit)
         g_cancellable_cancel(app->image_dialog);
     if (app->tor) {
         app->terminating = TRUE;
-        g_subprocess_send_signal(app->tor, SIGTERM);
+        terminate_tor(app);
         app->timer = g_timeout_add_seconds(4, kill_tor, app);
     }
     if (app->helper)
@@ -481,7 +528,7 @@ static gboolean bootstrap_timeout(gpointer data)
     app->timer = 0;
     add_log(app, "Tor", stalled ? "Tor bootstrap stalled" : "Connection timed out after 90 seconds");
     app->terminating = TRUE;
-    g_subprocess_send_signal(app->tor, SIGTERM);
+    terminate_tor(app);
     app->timer = g_timeout_add_seconds(4, kill_tor, app);
     return G_SOURCE_REMOVE;
 }
@@ -524,8 +571,11 @@ static void network_changed(GNetworkMonitor *monitor, gboolean available, gpoint
 {
     (void)monitor;
     App *app = data;
-    if (app->network_available == available)
+    if (app->network_available == available) {
+        if (available)
+            probe_after_network_change(app);
         return;
+    }
     app->network_available = available;
     add_log(app, "Network", available ? "Network route restored" : "Network route lost");
     if (!app->wanted)
@@ -580,6 +630,8 @@ static void tor_line(GObject *source, GAsyncResult *result, gpointer data)
 
 static void stop_health(App *app)
 {
+    app->usable = FALSE;
+    g_clear_handle_id(&app->network_probe, g_source_remove);
     if (app->health_timer) {
         g_source_remove(app->health_timer);
         app->health_timer = 0;
@@ -607,7 +659,13 @@ static void run_probe(App *app, gboolean fallback);
 
 static void probe_result(App *app, gboolean healthy, gboolean fallback)
 {
+    app->usable = healthy;
+    if (app->status)
+        gtk_label_set_text(GTK_LABEL(app->status), tr(healthy ? app->status_message : "Checking SOCKS5…"));
     if (healthy) {
+#ifdef G_OS_WIN32
+        launch_pending_client(app);
+#endif
         gboolean report = !app->probe_reported || app->misses || app->renewed || app->restarted_for_health;
         app->probe_reported = TRUE;
         if ((app->current_mode == PICK_MANUAL || app->current_mode == PICK_AUTO) &&
@@ -667,7 +725,7 @@ static void restart_after_probe(App *app)
     stop_health(app);
     display(app, RETRY, "SOCKS5 is not responding. Reconnecting…");
     app->terminating = TRUE;
-    g_subprocess_send_signal(app->tor, SIGTERM);
+    terminate_tor(app);
     app->timer = g_timeout_add_seconds(4, kill_tor, app);
 }
 
@@ -772,10 +830,11 @@ static void probe_done(GObject *source, GAsyncResult *result, gpointer data)
 static void run_probe(App *app, gboolean fallback)
 {
     g_autofree char *socks = g_strdup_printf("socks5h://127.0.0.1:%d", app->port);
-    const char *args[] = { "curl", "-q", "--fail", "--silent", "--max-time", "10",
+    g_autofree char *curl = curl_program(app);
+    const char *args[] = { curl, "-q", "--fail", "--silent", "--max-time", "10",
         "--connect-timeout", "5", "--max-filesize", "4096", "--proto", "=https",
         "--noproxy", "", "--proxy", socks,
-        fallback ? "--output" : "--header", fallback ? "/dev/null" : "Accept: application/json",
+        fallback ? "--output" : "--header", fallback ? NULL_DEVICE : "Accept: application/json",
         fallback ? "--write-out" : "https://check.torproject.org/api/ip",
         fallback ? "%{http_code}" : NULL, fallback ? "https://www.gstatic.com/generate_204" : NULL, NULL };
     app->probe = g_subprocess_newv(args, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
@@ -797,10 +856,42 @@ static gboolean check_health(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean network_probe_due(gpointer data)
+{
+    App *app = data;
+    if (app->probe)
+        return G_SOURCE_CONTINUE;
+    app->network_probe = 0;
+    check_health(app);
+    return G_SOURCE_REMOVE;
+}
+
+static void probe_after_network_change(App *app)
+{
+    if (app->phase == ONLINE && app->wanted && !app->network_probe)
+        app->network_probe = g_timeout_add_seconds(2, network_probe_due, app);
+}
+
+#ifdef G_OS_WIN32
+static gboolean poll_windows_routes(gpointer data)
+{
+    App *app = data;
+    if (windows_network_changed(app->route_watch))
+        probe_after_network_change(app);
+    return G_SOURCE_CONTINUE;
+}
+#endif
+
 static char *tor_quote(const char *path)
 {
     g_autoptr(GString) quoted = g_string_new("\"");
     for (const char *p = path; *p; p++) {
+#ifdef G_OS_WIN32
+        if (*p == '\\') {
+            g_string_append_c(quoted, '/');
+            continue;
+        }
+#endif
         if (*p == '\\' || *p == '"')
             g_string_append_c(quoted, '\\');
         g_string_append_c(quoted, *p);
@@ -818,39 +909,69 @@ static char *find_asset(App *app, const char *directory, const char *name)
     return g_build_filename(app->prefix, directory, "mostik-gui", name, NULL);
 }
 
+static char *curl_program(App *app)
+{
+#ifdef G_OS_WIN32
+    g_autofree char *local = g_build_filename(app->home, "curl.exe", NULL);
+    if (g_file_test(local, G_FILE_TEST_IS_REGULAR))
+        return g_steal_pointer(&local);
+    return windows_system_program("curl.exe");
+#else
+    (void)app;
+    return g_strdup("curl");
+#endif
+}
+
 static void start_tor(App *app, const char *bridges)
 {
     g_assert(bridges != NULL);
-    g_autofree char *tor = app->bundle ? g_build_filename(app->bundle, "tor", "tor", NULL) :
-                                      g_find_program_in_path("tor");
+    g_autofree char *tor = app->bundle ? g_build_filename(app->bundle, "tor", "tor" EXE, NULL) :
+                                      g_find_program_in_path("tor" EXE);
     g_autofree char *transport = app->bundle ?
-        g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird", NULL) :
-        find_asset(app, "lib", "lyrebird");
+        g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird" EXE, NULL) :
+        find_asset(app, "lib", "lyrebird" EXE);
     if (!tor || !g_file_test(tor, G_FILE_TEST_IS_EXECUTABLE) || (*bridges && !g_file_test(transport, G_FILE_TEST_IS_EXECUTABLE))) {
         failure(app, "Tor or Lyrebird is missing. Install the Arch package or specify a Tor Expert Bundle.");
         return;
     }
     g_autofree char *data_dir = g_build_filename(app->state, "data", NULL);
     g_autofree char *dir = tor_quote(data_dir);
+#ifndef G_OS_WIN32
     if (*bridges && strpbrk(transport, " \t#\\")) {
         failure(app, "The Lyrebird path may only contain plain path characters without spaces, # or backslashes.");
         return;
     }
+
+#endif
     g_autoptr(GString) config = g_string_new(NULL);
     g_string_append_printf(config,
         "ClientOnly 1\nDataDirectory %s\nSocksPort 127.0.0.1:%d\n"
         "UseBridges %d\n"
         "GeoIPFile \"\"\nGeoIPv6File \"\"\nLog notice stdout\n"
-        "SafeLogging 1\n__OwningControllerProcess %ld\n", dir, app->port, *bridges != '\0', (long)getpid());
+        "SafeLogging 1\n", dir, app->port, *bridges != '\0');
+#ifndef G_OS_WIN32
+    g_string_append_printf(config, "__OwningControllerProcess %ld\n", (long)getpid());
+#endif
     if (*bridges)
         g_string_append_printf(config,
-            "ClientTransportPlugin webtunnel,obfs4,snowflake,meek_lite exec %s\n", transport);
+            "ClientTransportPlugin webtunnel,obfs4,snowflake,meek_lite exec %s\n",
+#ifdef G_OS_WIN32
+            TOR_TRANSPORT);
+#else
+            transport);
+#endif
     if (app->control_path) {
         g_autofree char *socket_path = tor_quote(app->control_path);
         g_autofree char *cookie_path = tor_quote(app->cookie_path);
         g_unlink(app->control_path);
-        g_string_append_printf(config, "ControlSocket %s\nCookieAuthentication 1\nCookieAuthFile %s\n",
-                               socket_path, cookie_path);
+        g_unlink(app->cookie_path);
+#ifdef G_OS_WIN32
+        g_string_append_printf(config, "ControlPort 127.0.0.1:auto\nControlPortWriteToFile %s\n",
+                               socket_path);
+#else
+        g_string_append_printf(config, "ControlSocket %s\n", socket_path);
+#endif
+        g_string_append_printf(config, "CookieAuthentication 1\nCookieAuthFile %s\n", cookie_path);
     }
     app->renewed = FALSE;
     app->probe_reported = FALSE;
@@ -878,11 +999,18 @@ static void start_tor(App *app, const char *bridges)
     g_subprocess_launcher_setenv(launch, "GOMAXPROCS", "2", FALSE);
     g_subprocess_launcher_setenv(launch, "GOGC", "60", FALSE);
     g_subprocess_launcher_setenv(launch, "MALLOC_ARENA_MAX", "2", FALSE);
+#ifdef G_OS_WIN32
+    g_autofree char *directory = g_path_get_dirname(tor);
+    g_autofree char *parent = g_strdup_printf("%ld", (long)getpid());
+    g_autofree char *supervisor = find_asset(app, "lib", "mostik-tor.exe");
+    app->tor = g_subprocess_launcher_spawn(launch, NULL, supervisor, parent, tor, app->config, directory, NULL);
+#else
     if (app->bundle) {
         g_autofree char *lib = g_path_get_dirname(tor);
         g_subprocess_launcher_setenv(launch, "LD_LIBRARY_PATH", lib, TRUE);
     }
     app->tor = g_subprocess_launcher_spawn(launch, NULL, tor, "-f", app->config, NULL);
+#endif
     if (!app->tor) {
         g_unlink(app->config);
         failure(app, "Could not start Tor.");
@@ -1001,15 +1129,16 @@ static GSubprocess *fetch_process(App *app, const char *transport, gboolean via_
     g_autofree char *body = g_strdup_printf("{\"country\":\"%s\",\"transports\":[%s]}",
         app->country, transport);
     if (!via_tor) {
-        g_autofree char *helper = find_asset(app, "lib", "mostik-moat");
+        g_autofree char *helper = find_asset(app, "lib", "mostik-moat" EXE);
         g_autofree char *lyrebird = app->bundle ?
-            g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird", NULL) :
-            find_asset(app, "lib", "lyrebird");
+            g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird" EXE, NULL) :
+            find_asset(app, "lib", "lyrebird" EXE);
         return g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
             NULL, helper, body, lyrebird, app->state, NULL);
     }
     g_autofree char *proxy = g_strdup_printf("socks5h://127.0.0.1:%d", app->port);
-    const char *args[] = { "curl", "-q", "--fail", "--silent", "--max-time", "12",
+    g_autofree char *curl = curl_program(app);
+    const char *args[] = { curl, "-q", "--fail", "--silent", "--max-time", "12",
         "--max-filesize", "32768", "--proto", "=https", "--header", "Content-Type: application/json",
         "--noproxy", "", "--proxy", proxy, "--data-binary", body,
         "https://bridges.torproject.org/moat/circumvention/settings", NULL };
@@ -1127,7 +1256,7 @@ static void qr_finished(GObject *source, GAsyncResult *result, gpointer data)
 
 static void start_qr(App *app, const char *target)
 {
-    g_autofree char *helper = find_asset(app, "lib", "mostik-qr");
+    g_autofree char *helper = find_asset(app, "lib", "mostik-qr" EXE);
     const char *args[] = { helper, "image", target, NULL };
     if (app->headless) {
         run_helper(app, args, QR, "Reading QR code from image…");
@@ -1152,7 +1281,12 @@ static gboolean port_available(App *app)
         G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, NULL);
     g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
     g_autoptr(GSocketAddress) address = g_inet_socket_address_new(loopback, app->port);
-    if (socket && g_socket_bind(socket, address, TRUE, NULL))
+#ifdef G_OS_WIN32
+    gboolean reuse = FALSE;
+#else
+    gboolean reuse = TRUE;
+#endif
+    if (socket && g_socket_bind(socket, address, reuse, NULL))
         return TRUE;
     g_autofree char *message = g_strdup_printf(tr("Port 127.0.0.1:%d is unavailable. Choose a different port."), app->port);
     failure(app, message);
@@ -1329,7 +1463,7 @@ static void camera_clicked(GtkButton *button, gpointer data)
     App *app = data;
     if (!can_import(app))
         return;
-    g_autofree char *helper = find_asset(app, "lib", "mostik-qr");
+    g_autofree char *helper = find_asset(app, "lib", "mostik-qr" EXE);
     app->scan = camera_scan_start(app->window, helper, app->device, camera_finished, app);
     import_notice(app, app->scan ? "Scanning QR code from camera…" : "Could not start the camera.");
     update_import_actions(app);
@@ -1374,11 +1508,14 @@ static gboolean close_window(GtkWindow *window, gpointer data)
     return TRUE;
 }
 
+#ifndef G_OS_WIN32
 static gboolean signal_exit(gpointer data)
 {
     stop(data, TRUE);
     return G_SOURCE_CONTINUE;
 }
+
+#endif
 
 static GtkWidget *button(const char *label, const char *style, gpointer parent,
                          GCallback clicked, App *app)
@@ -1979,6 +2116,9 @@ static void build_window_content(App *app)
     app->toggle = button("Connect", "filled", card, G_CALLBACK(toggle), app);
     gtk_widget_set_halign(app->toggle, GTK_ALIGN_END);
     gtk_widget_add_css_class(app->toggle, "connection-toggle");
+#ifdef G_OS_WIN32
+    button("Open through Mostik", "outlined", card, G_CALLBACK(windows_client_clicked), app);
+#endif
 
     GtkBox *bridges = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
     gtk_widget_add_css_class(GTK_WIDGET(bridges), "connection");
@@ -2054,6 +2194,150 @@ static gboolean country_valid(const char *country)
     return country && strlen(country) == 2 && g_ascii_islower(country[0]) && g_ascii_islower(country[1]);
 }
 
+#ifdef G_OS_WIN32
+static void launch_pending_client(App *app)
+{
+    if (!app->pending_client || !app->usable)
+        return;
+    g_autofree char *client = g_steal_pointer(&app->pending_client);
+    g_autofree char *pattern = g_steal_pointer(&app->pending_proxy_template);
+    g_autofree char *port = g_strdup_printf("%d", app->port);
+    g_auto(GStrv) parts = g_strsplit(pattern, "{port}", -1);
+    g_autofree char *proxy = g_strjoinv(port, parts);
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE);
+    g_autofree char *directory = g_path_get_dirname(client);
+    g_subprocess_launcher_set_cwd(launcher, directory);
+    g_autoptr(GSubprocess) child = g_subprocess_launcher_spawn(launcher, &error, client, proxy, NULL);
+    if (!child)
+        add_log(app, "Application", "Could not open the selected client.");
+}
+
+static const char default_client_proxy[] = "--proxy-server=socks5://127.0.0.1:{port}";
+
+static void request_client(App *app, const char *path, const char *proxy_template)
+{
+    if (app->quitting || app->phase == STOPPING)
+        return;
+    g_free(app->pending_client);
+    app->pending_client = g_strdup(path);
+    g_free(app->pending_proxy_template);
+    app->pending_proxy_template = g_strdup(proxy_template);
+    if (app->phase == IDLE)
+        connect_selected(app, app->mode);
+    else if (app->phase == ONLINE) {
+        if (app->usable)
+            launch_pending_client(app);
+        else
+            check_health(app);
+    }
+}
+
+static char *discord_windows_path(void)
+{
+    g_autofree char *root = g_build_filename(g_get_user_data_dir(), "Discord", NULL);
+    g_autoptr(GDir) versions = g_dir_open(root, 0, NULL);
+    if (!versions)
+        return NULL;
+    guint64 newest = 0;
+    char *found = NULL;
+    const char *entry;
+    while ((entry = g_dir_read_name(versions))) {
+        unsigned major, minor, patch;
+        char tail;
+        if (sscanf(entry, "app-%u.%u.%u%c", &major, &minor, &patch, &tail) != 3 ||
+            major > 65535 || minor > 65535 || patch > 65535)
+            continue;
+        guint64 version = ((guint64)major << 32) | ((guint64)minor << 16) | patch;
+        g_autofree char *path = g_build_filename(root, entry, "Discord.exe", NULL);
+        if (version >= newest && g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+            newest = version;
+            g_free(found);
+            found = g_steal_pointer(&path);
+        }
+    }
+    return found;
+}
+
+static void native_client_clicked(GtkButton *button, gpointer data)
+{
+    App *app = data;
+    const char *path = g_object_get_data(G_OBJECT(button), "client-path");
+    request_client(app, path, default_client_proxy);
+    GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
+    gtk_window_destroy(GTK_WINDOW(root));
+}
+
+static void other_client_clicked(GtkButton *button, gpointer data)
+{
+    GtkWidget *entry = g_object_get_data(G_OBJECT(button), "client-entry");
+    const char *path = gtk_editable_get_text(GTK_EDITABLE(entry));
+    if (!g_path_is_absolute(path) || !g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        gtk_widget_add_css_class(entry, "error");
+        return;
+    }
+    GtkWidget *proxy_entry = g_object_get_data(G_OBJECT(button), "client-proxy");
+    const char *proxy = gtk_editable_get_text(GTK_EDITABLE(proxy_entry));
+    if (!strstr(proxy, "{port}")) {
+        gtk_widget_add_css_class(proxy_entry, "error");
+        return;
+    }
+    App *app = data;
+    g_key_file_set_string(app->settings, "Windows", "client-path", path);
+    g_key_file_set_string(app->settings, "Windows", "client-proxy", proxy);
+    write_keyfile(app->settings, app->settings_path);
+    request_client(app, path, proxy);
+    GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
+    gtk_window_destroy(GTK_WINDOW(root));
+}
+
+static void detected_client_button(GtkBox *box, App *app, const char *name, char *path)
+{
+    if (!path)
+        return;
+    GtkWidget *item = button(name, "outlined", box, G_CALLBACK(native_client_clicked), app);
+    g_object_set_data_full(G_OBJECT(item), "client-path", path, g_free);
+}
+
+static void windows_client_clicked(GtkButton *source, gpointer data)
+{
+    (void)source;
+    App *app = data;
+    GtkWindow *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_title(window, tr("Open through Mostik"));
+    gtk_window_set_default_size(window, 440, -1);
+    gtk_window_set_transient_for(window, app->window);
+    gtk_window_set_destroy_with_parent(window, TRUE);
+    gtk_window_set_modal(window, TRUE);
+    gtk_widget_add_css_class(GTK_WIDGET(window), "mostik-gui");
+    GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
+    gtk_widget_add_css_class(GTK_WIDGET(body), "body");
+    gtk_window_set_child(window, GTK_WIDGET(body));
+    detected_client_button(body, app, "Discord Stable", discord_windows_path());
+    char *vesktop = g_build_filename(g_get_user_data_dir(), "Programs", "Vesktop", "Vesktop.exe", NULL);
+    if (g_file_test(vesktop, G_FILE_TEST_IS_REGULAR))
+        detected_client_button(body, app, "Vesktop", vesktop);
+    else
+        g_free(vesktop);
+    label(body, "Executable path for another client", "section");
+    GtkWidget *entry = gtk_entry_new();
+    gtk_box_append(body, entry);
+    g_autofree char *saved = g_key_file_get_string(app->settings, "Windows", "client-path", NULL);
+    if (saved)
+        gtk_editable_set_text(GTK_EDITABLE(entry), saved);
+    label(body, "Proxy argument with {port}", "section");
+    GtkWidget *proxy = gtk_entry_new();
+    gtk_box_append(body, proxy);
+    g_autofree char *pattern = g_key_file_get_string(app->settings, "Windows", "client-proxy", NULL);
+    gtk_editable_set_text(GTK_EDITABLE(proxy), pattern ? pattern : default_client_proxy);
+    GtkWidget *open = button("Open", "filled", body, G_CALLBACK(other_client_clicked), app);
+    g_object_set_data(G_OBJECT(open), "client-proxy", proxy);
+    g_object_set_data(G_OBJECT(open), "client-entry", entry);
+    gtk_window_present(window);
+}
+#endif
+
+#ifndef G_OS_WIN32
 static void connection_method(GDBusConnection *bus, const char *sender, const char *path,
                               const char *interface, const char *method, GVariant *parameters,
                               GDBusMethodInvocation *invocation, gpointer data)
@@ -2141,6 +2425,8 @@ static void discord_settings_refresh(DiscordSettings *settings)
     g_object_set_data_full(G_OBJECT(settings->rows), "discord-clients",
                            g_steal_pointer(&clients), (GDestroyNotify)g_ptr_array_unref);
 }
+
+#endif
 
 typedef struct {
     GtkDropDown *language;
@@ -2257,6 +2543,7 @@ static void settings_clicked(GtkButton *trigger, gpointer data)
     gtk_accessible_update_relation(GTK_ACCESSIBLE(form->autoconnect), GTK_ACCESSIBLE_RELATION_LABELLED_BY,
         startup_label, NULL, -1);
     gtk_box_append(startup, GTK_WIDGET(form->autoconnect));
+#ifndef G_OS_WIN32
     label(body, "Discord integration", "section");
     label(body, "Chat through Tor · voice connects directly", "muted");
     DiscordSettings *discord = g_new0(DiscordSettings, 1);
@@ -2267,6 +2554,7 @@ static void settings_clicked(GtkButton *trigger, gpointer data)
     discord->status = GTK_LABEL(label(body, "", "muted"));
     gtk_widget_set_visible(GTK_WIDGET(discord->status), FALSE);
     discord_settings_refresh(discord);
+#endif
     form->status = GTK_LABEL(label(body, "", "error"));
     GtkBox *actions = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
     gtk_box_append(body, GTK_WIDGET(actions));
@@ -2281,7 +2569,10 @@ int main(int argc, char **argv)
     gboolean print_version = FALSE;
     g_autofree char *mode_override = NULL;
     g_autofree char *discord_client = NULL;
-    App app = { .port = 9050, .port_override = G_MININT, .lock = -1, .check_interval = 15, .bootstrap_stall = 25 };
+#ifdef G_OS_WIN32
+    g_auto(GStrv) utf8_argv = g_win32_get_command_line();
+#endif
+    App app = { .port = 9050, .port_override = G_MININT, .check_interval = 15, .bootstrap_stall = 25 };
     GOptionEntry flags[] = {
         { "version", 0, 0, G_OPTION_ARG_NONE, &print_version, "Print the application version", NULL },
         { "port", 0, 0, G_OPTION_ARG_INT, &app.port_override, "Local SOCKS5 port", "PORT" },
@@ -2291,17 +2582,30 @@ int main(int argc, char **argv)
         { "bootstrap-stall", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_INT, &app.bootstrap_stall, NULL, NULL },
         { "mode", 0, 0, G_OPTION_ARG_STRING, &mode_override, "Connection method", "smart|manual|fetched|direct|snowflake|obfs4|meek" },
         { "country", 0, 0, G_OPTION_ARG_STRING, &app.country, "Moat country code (default ru)", "CC" },
+#ifdef G_OS_WIN32
+        { "camera", 0, 0, G_OPTION_ARG_STRING, &app.device, "Camera index", "INDEX" },
+#else
         { "camera", 0, 0, G_OPTION_ARG_FILENAME, &app.device, "V4L2 camera", "DEVICE" },
+#endif
         { "qr-file", 0, 0, G_OPTION_ARG_FILENAME, &app.qr_file, "Import a QR image at startup", "FILE" },
         { "connect", 0, 0, G_OPTION_ARG_NONE, &app.autoconnect, "Connect when the window opens", NULL },
+#ifndef G_OS_WIN32
         { "discord-client", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_STRING, &discord_client, NULL, NULL },
+#endif
         { "headless", 0, 0, G_OPTION_ARG_NONE, &app.headless, "Connect without a window", NULL },
         {0}
     };
     g_autoptr(GOptionContext) options = g_option_context_new(NULL);
     g_option_context_add_main_entries(options, flags, NULL);
     g_autoptr(GError) error = NULL;
-    if (!g_option_context_parse(options, &argc, &argv, &error) || (argc != 1 && !discord_client) ||
+#ifdef G_OS_WIN32
+    gboolean parsed = g_option_context_parse_strv(options, &utf8_argv, &error);
+    argv = utf8_argv;
+    argc = g_strv_length(utf8_argv);
+#else
+    gboolean parsed = g_option_context_parse(options, &argc, &argv, &error);
+#endif
+    if (!parsed || (argc != 1 && !discord_client) ||
         (app.port_override != G_MININT && (app.port_override < 1 || app.port_override > 65535)) || app.check_interval < 1 || app.check_interval > 3600 || app.bootstrap_stall < 1 || app.bootstrap_stall > 90 ||
         (app.country && !country_valid(app.country)) ||
         (mode_override && !g_strv_contains(mode_ids, mode_override))) {
@@ -2314,7 +2618,11 @@ int main(int argc, char **argv)
     }
     if (app.port_override == G_MININT)
         app.port_override = 0;
+#ifdef G_OS_WIN32
+    g_autofree char *binary = windows_executable();
+#else
     g_autofree char *binary = g_file_read_link("/proc/self/exe", NULL);
+#endif
     app.self = strchr(argv[0], '/') ? g_canonicalize_filename(argv[0], NULL) : g_find_program_in_path(argv[0]);
     if (!app.self)
         app.self = g_strdup(binary ? binary : argv[0]);
@@ -2325,8 +2633,12 @@ int main(int argc, char **argv)
         g_free(app.bundle);
         app.bundle = absolute;
     } else {
+#ifdef G_OS_WIN32
+        g_autofree char *bundle = g_strdup(app.home);
+#else
         g_autofree char *bundle = g_build_filename(app.home, "bundle", NULL);
-        g_autofree char *tor = g_build_filename(bundle, "tor", "tor", NULL);
+#endif
+        g_autofree char *tor = g_build_filename(bundle, "tor", "tor" EXE, NULL);
         if (g_file_test(tor, G_FILE_TEST_IS_EXECUTABLE))
             app.bundle = g_steal_pointer(&bundle);
     }
@@ -2335,8 +2647,23 @@ int main(int argc, char **argv)
         g_free(app.state);
         app.state = absolute;
     } else {
+#ifdef G_OS_WIN32
+        app.state = g_build_filename(g_get_user_data_dir(), "Mostik", NULL);
+#else
         app.state = g_build_filename(g_get_user_state_dir(), "mostik-gui", NULL);
+#endif
     }
+#ifdef G_OS_WIN32
+    if (!app.device)
+        app.device = g_strdup("default");
+    if (strpbrk(app.state, "\r\n") || (app.bundle && strpbrk(app.bundle, "\r\n")) ||
+        g_mkdir_with_parents(app.state, 0700) || !(app.lock = windows_state_lock(app.state))) {
+        if (!app.headless)
+            windows_show_start_error();
+        g_printerr("The Mostik state directory is already in use or inaccessible.\n");
+        return 2;
+    }
+#else
     if (discord_client) {
         g_autofree char *settings_path = g_build_filename(app.state, "settings.ini", NULL);
         g_autoptr(GKeyFile) settings = g_key_file_new();
@@ -2368,6 +2695,7 @@ int main(int argc, char **argv)
         g_printerr("The Mostik state directory is already in use or inaccessible.\n");
         return 2;
     }
+#endif
     app.settings_path = g_build_filename(app.state, "settings.ini", NULL);
     app.disabled_path = g_build_filename(app.state, "disabled-bridges.ini", NULL);
     app.settings = g_key_file_new();
@@ -2399,19 +2727,28 @@ int main(int argc, char **argv)
     if (g_file_get_contents(app.choice_path, &choice, NULL, NULL))
         app.prefer_auto = !g_strcmp0(choice, "automatic\n");
     app.bridge_success = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+#ifdef G_OS_WIN32
+    app.control_path = g_build_filename(app.state, "control-port", NULL);
+#else
     app.control_path = g_build_filename(app.state, "control", NULL);
     if (strlen(app.control_path) >= 104)
         g_clear_pointer(&app.control_path, g_free);
+#endif
     app.cookie_path = g_build_filename(app.state, "control-cookie", NULL);
     app.config = g_build_filename(app.state, "torrc", NULL);
     app.network = g_network_monitor_get_default();
     app.network_available = g_network_monitor_get_network_available(app.network);
     app.network_signal = g_signal_connect(app.network, "network-changed", G_CALLBACK(network_changed), &app);
+#ifdef G_OS_WIN32
+    app.route_watch = windows_network_watch();
+    app.route_timer = g_timeout_add_seconds(1, poll_windows_routes, &app);
+#else
     guint term = g_unix_signal_add(SIGTERM, signal_exit, &app);
     guint interrupt = g_unix_signal_add(SIGINT, signal_exit, &app);
     g_autoptr(GDBusConnection) session_bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     guint connection_object = 0;
     guint connection_owner = register_connection(&app, session_bus, &connection_object);
+#endif
     if (app.headless) {
         app.loop = g_main_loop_new(NULL, FALSE);
         if (app.qr_file) {
@@ -2432,14 +2769,22 @@ int main(int argc, char **argv)
         g_application_run(G_APPLICATION(app.gui), 1, argv);
         g_object_unref(app.gui);
     }
+#ifdef G_OS_WIN32
+    g_source_remove(app.route_timer);
+    windows_network_free(app.route_watch);
+    windows_state_unlock(app.lock);
+    g_free(app.pending_client);
+    g_free(app.pending_proxy_template);
+#else
     if (connection_owner)
         g_bus_unown_name(connection_owner);
     if (connection_object)
         g_dbus_connection_unregister_object(session_bus, connection_object);
     g_source_remove(term);
     g_source_remove(interrupt);
-    g_signal_handler_disconnect(app.network, app.network_signal);
     close(app.lock);
+#endif
+    g_signal_handler_disconnect(app.network, app.network_signal);
     g_free(app.self);
     g_free(app.home);
     g_free(app.prefix);

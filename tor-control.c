@@ -1,5 +1,8 @@
 #include "tor-control.h"
+#include "windows-platform.h"
+#ifndef G_OS_WIN32
 #include <gio/gunixsocketaddress.h>
+#endif
 
 static void record(GHashTable *statuses, const char *field, BridgeStatus status)
 {
@@ -74,14 +77,33 @@ GHashTable *tor_control_query(const char *socket_path, const char *cookie_path,
 {
     g_autoptr(GSocketClient) client = g_socket_client_new();
     g_socket_client_set_timeout(client, 2);
+#ifdef G_OS_WIN32
+    g_autofree char *endpoint = NULL;
+    if (!g_file_get_contents(socket_path, &endpoint, NULL, NULL) ||
+        !g_str_has_prefix(endpoint, "PORT=127.0.0.1:"))
+        return NULL;
+    g_strchomp(endpoint);
+    guint64 port;
+    if (!g_ascii_string_to_unsigned(endpoint + strlen("PORT=127.0.0.1:"), 10, 1, 65535, &port, NULL))
+        return NULL;
+    g_autoptr(GInetAddress) loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+    g_autoptr(GSocketAddress) address = g_inet_socket_address_new(loopback, port);
+    g_socket_client_set_enable_proxy(client, FALSE);
+#else
     g_autoptr(GSocketAddress) address = g_unix_socket_address_new(socket_path);
+#endif
     g_autoptr(GSocketConnection) connection = g_socket_client_connect(client,
         G_SOCKET_CONNECTABLE(address), NULL, NULL);
     if (!connection)
         return NULL;
+#ifdef G_OS_WIN32
+    if (!windows_control_owner(connection, pid))
+        return NULL;
+#else
     g_autoptr(GCredentials) peer = g_socket_get_credentials(g_socket_connection_get_socket(connection), NULL);
     if (!peer || g_credentials_get_unix_pid(peer, NULL) != pid)
         return NULL;
+#endif
     g_autofree char *cookie = NULL;
     gsize length = 0;
     if (!g_file_get_contents(cookie_path, &cookie, &length, NULL) || length != 32)

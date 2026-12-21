@@ -2,10 +2,12 @@
 #include "camera-frame.h"
 #include "language.h"
 #include "bridges.h"
+#ifndef G_OS_WIN32
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 
 struct CameraScan {
     GtkWindow *window;
@@ -20,12 +22,15 @@ struct CameraScan {
     unsigned char header[5];
     guchar *payload;
     guint32 size;
+#ifndef G_OS_WIN32
     int device_fd;
     int sharpness, exposure_mode, exposure_time;
     gboolean changed_sharpness, changed_exposure;
     guint frames;
+#endif
 };
 
+#ifndef G_OS_WIN32
 static gboolean read_control(int fd, guint32 id, int *value)
 {
     struct v4l2_control control = { .id = id };
@@ -65,6 +70,8 @@ static void try_short_exposure(CameraScan *scan)
         restore_exposure(scan);
 }
 
+#endif
+
 static void read_header(CameraScan *scan);
 
 void camera_scan_cancel(CameraScan *scan)
@@ -86,12 +93,14 @@ static void camera_exit(GObject *source, GAsyncResult *result, gpointer data)
     CameraScan *scan = data;
     g_subprocess_wait_finish(G_SUBPROCESS(source), result, NULL);
     int status = g_subprocess_get_if_exited(scan->child) ? g_subprocess_get_exit_status(scan->child) : 2;
+#ifndef G_OS_WIN32
     if (scan->device_fd >= 0) {
         restore_exposure(scan);
         if (scan->changed_sharpness)
             set_control(scan->device_fd, V4L2_CID_SHARPNESS, scan->sharpness);
         close(scan->device_fd);
     }
+#endif
     gtk_window_destroy(scan->window);
     scan->done(scan->data, scan->result, scan->cancelled, status);
     g_object_unref(scan->child);
@@ -111,6 +120,7 @@ static void read_packet(GObject *source, GAsyncResult *result, gpointer data)
         return;
     }
     if (scan->header[0] == 'F') {
+#ifndef G_OS_WIN32
         if (scan->device_fd >= 0) {
             scan->frames++;
             if (scan->frames % 48 == 12)
@@ -118,6 +128,7 @@ static void read_packet(GObject *source, GAsyncResult *result, gpointer data)
             else if (scan->frames % 48 == 36)
                 restore_exposure(scan);
         }
+#endif
         g_autoptr(GBytes) pixels = g_bytes_new_take(g_steal_pointer(&scan->payload), scan->size);
         g_autoptr(GdkTexture) frame = gdk_memory_texture_new(CAMERA_WIDTH, CAMERA_HEIGHT, GDK_MEMORY_R8G8B8, pixels, CAMERA_WIDTH * 3);
         gtk_picture_set_paintable(scan->picture, GDK_PAINTABLE(frame));
@@ -168,6 +179,7 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
     if (!child)
         return NULL;
     CameraScan *scan = g_new0(CameraScan, 1);
+#ifndef G_OS_WIN32
     scan->device_fd = test ? -1 : open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (scan->device_fd >= 0) {
         struct v4l2_queryctrl bounds = { .id = V4L2_CID_SHARPNESS };
@@ -177,6 +189,7 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
             scan->changed_sharpness = set_control(scan->device_fd, V4L2_CID_SHARPNESS, bounds.default_value);
         }
     }
+#endif
     scan->child = child;
     scan->stream = g_subprocess_get_stdout_pipe(child);
     scan->data = data;

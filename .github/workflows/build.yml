@@ -1,0 +1,137 @@
+name: Mostik builds
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed git gtk4 json-glib zxing-cpp python ffmpeg qrencode curl tor pkgconf
+      - uses: actions/checkout@v4
+      - name: Test and build Arch package
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIO_USE_NETWORK_MONITOR=base
+          version=$(sed -n 's/^VERSION ?= //p' Makefile)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#v}; fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          make -j2 VERSION="$version" test
+          git archive --prefix="mostik-gui-$version/" HEAD | gzip -n > "mostik-gui-$version.tar.gz"
+          source_hash=$(sha256sum "mostik-gui-$version.tar.gz" | cut -d ' ' -f 1)
+          sed -i "s/^pkgver=.*/pkgver=$version/;s/^sha256sums=('[a-f0-9]*/sha256sums=('$source_hash/" PKGBUILD
+          useradd --create-home builder
+          chown -R builder:builder .
+          runuser -u builder -- env GIO_USE_NETWORK_MONITOR=base makepkg --noconfirm
+          mkdir release
+          cp -- mostik-gui-*.pkg.tar.zst "mostik-gui-$version.tar.gz" release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: release/
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make gnupg curl
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-json-glib
+            mingw-w64-ucrt-x86_64-zxing-cpp mingw-w64-ucrt-x86_64-python
+      - name: Test Windows build
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^VERSION ?= //p' Makefile)
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#v}; fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          make -j2 WINDOWS=1 VERSION="$version" test
+      - name: Verify Tor bundle and assemble portable ZIP
+        run: |
+          set -euo pipefail
+          base=https://archive.torproject.org/tor-package-archive/torbrowser/16.0.4
+          bundle=tor-expert-bundle-windows-x86_64-16.0.4.tar.gz
+          curl -fLsS --retry 3 --output "$bundle" "$base/$bundle"
+          curl -fLsS --retry 3 --output "$bundle.asc" "$base/$bundle.asc"
+          curl -fLsS --retry 3 https://openpgpkey.torproject.org/.well-known/openpgpkey/torproject.org/hu/kounek7zrdx745qydx6p59t9mqjpuhdf -o tor-signing-key
+          export GNUPGHOME=$(mktemp -d)
+          gpg --batch --import tor-signing-key
+          gpg --batch --export EF6E286DDA85EA2A4BA7DE684E2C6E8793298290 > tor-signing.gpg
+          gpgv --keyring "$PWD/tor-signing.gpg" "$bundle.asc" "$bundle"
+          python3 package-windows.py /ucrt64 "$bundle" release/Mostik-Windows-x64-Portable.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/
+          if-no-files-found: error
+
+  release-draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [linux, windows]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Upload draft release assets
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --draft ./*
+  verify-download:
+    runs-on: windows-2025
+    needs: release-draft
+    steps:
+      - name: Download and run the release ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = 'Mostik-Windows-x64-Portable.zip'
+          gh release download "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --pattern "$archive" --pattern SHA256SUMS
+          if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          $expected = ((Get-Content SHA256SUMS | Where-Object { $_.EndsWith("  $archive") }) -split '\s+')[0]
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP checksum mismatch' }
+          Expand-Archive $archive -DestinationPath 'Mostik download test'
+          $exe = 'Mostik download test\Mostik\Mostik.exe'
+          $app = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -Wait -RedirectStandardOutput version.txt
+          if ($app.ExitCode -ne 0 -or (Get-Content version.txt) -ne "mostik-gui $($env:GITHUB_REF_NAME.Substring(1))") {
+            throw 'Downloaded Mostik executable failed the version check'
+          }
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: verify-download
+    permissions:
+      contents: write
+    steps:
+      - name: Publish verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

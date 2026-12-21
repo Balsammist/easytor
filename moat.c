@@ -1,18 +1,28 @@
 #include "bridges.h"
 #include <gio/gio.h>
+#ifdef G_OS_WIN32
+#include <glib/gwin32.h>
+#include "windows-platform.h"
+#else
 #include <gio/gunixinputstream.h>
+#endif
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <stdio.h>
+#ifndef G_OS_WIN32
 #include <sys/prctl.h>
 #include <unistd.h>
+#endif
 
+#ifndef G_OS_WIN32
 static void stop_with_parent(gpointer data)
 {
     pid_t parent = GPOINTER_TO_INT(data);
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
         _exit(1);
 }
+
+#endif
 
 static GSubprocessLauncher *launcher(GSubprocessFlags flags)
 {
@@ -21,7 +31,9 @@ static GSubprocessLauncher *launcher(GSubprocessFlags flags)
         "all_proxy", "ALL_PROXY", "TOR_PT_PROXY", NULL };
     for (guint i = 0; proxy_variables[i]; i++)
         g_subprocess_launcher_unsetenv(launch, proxy_variables[i]);
+#ifndef G_OS_WIN32
     g_subprocess_launcher_set_child_setup(launch, stop_with_parent, GINT_TO_POINTER(getpid()), NULL);
+#endif
     return launch;
 }
 
@@ -29,7 +41,12 @@ static char *request(const char *body, const char *proxy)
 {
     g_autoptr(GSubprocessLauncher) launch = launcher(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
         G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-    g_autoptr(GSubprocess) curl = g_subprocess_launcher_spawn(launch, NULL, "curl", "-q",
+#ifdef G_OS_WIN32
+    g_autofree char *curl_path = windows_system_program("curl.exe");
+#else
+    const char *curl_path = "curl";
+#endif
+    g_autoptr(GSubprocess) curl = g_subprocess_launcher_spawn(launch, NULL, curl_path, "-q",
         "--fail", "--silent", "--max-time", proxy ? "18" : "6",
         "--max-filesize", "32768", "--proto", "=https", "--noproxy", proxy ? "" : "*",
         "--proxy", proxy ? proxy : "", "--header", "Content-Type: application/json",
@@ -42,6 +59,7 @@ static char *request(const char *body, const char *proxy)
     return bridges ? g_steal_pointer(&output) : NULL;
 }
 
+#ifndef G_OS_WIN32
 static char *meek_endpoint(GSubprocess *transport)
 {
     GInputStream *stream = g_subprocess_get_stdout_pipe(transport);
@@ -66,6 +84,55 @@ static char *meek_endpoint(GSubprocess *transport)
     }
     return NULL;
 }
+
+#else
+typedef struct {
+    GMainLoop *loop;
+    GSubprocess *transport;
+    guint size;
+    char *endpoint;
+} EndpointRead;
+
+static gboolean meek_timeout(gpointer data)
+{
+    EndpointRead *read = data;
+    g_subprocess_force_exit(read->transport);
+    return G_SOURCE_REMOVE;
+}
+
+static void meek_line(GObject *source, GAsyncResult *result, gpointer data)
+{
+    EndpointRead *read = data;
+    gsize length = 0;
+    GDataInputStream *input = G_DATA_INPUT_STREAM(source);
+    g_autofree char *line = g_data_input_stream_read_line_finish(input, result, &length, NULL);
+    static const char prefix[] = "CMETHOD meek_lite socks5 127.0.0.1:";
+    guint64 port;
+    if (line && length < 4096 && g_str_has_prefix(line, prefix) &&
+        g_ascii_string_to_unsigned(line + sizeof prefix - 1, 10, 1, 65535, &port, NULL)) {
+        read->endpoint = g_strdup_printf("127.0.0.1:%" G_GUINT64_FORMAT, port);
+    } else if (line && length < 4096 && (read->size += length + 1) < 4096) {
+        g_data_input_stream_read_line_async(input, G_PRIORITY_DEFAULT, NULL, meek_line, read);
+        return;
+    }
+    g_main_loop_quit(read->loop);
+}
+
+static char *meek_endpoint(GSubprocess *transport)
+{
+    g_autoptr(GDataInputStream) input = g_data_input_stream_new(g_subprocess_get_stdout_pipe(transport));
+    g_data_input_stream_set_newline_type(input, G_DATA_STREAM_NEWLINE_TYPE_ANY);
+    g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+    EndpointRead state = { .loop = loop, .transport = transport };
+    g_autoptr(GSource) timeout = g_timeout_source_new_seconds(5);
+    g_source_set_callback(timeout, meek_timeout, &state, NULL);
+    g_source_attach(timeout, NULL);
+    g_data_input_stream_read_line_async(input, G_PRIORITY_DEFAULT, NULL, meek_line, &state);
+    g_main_loop_run(loop);
+    g_source_destroy(timeout);
+    return state.endpoint;
+}
+#endif
 
 static char *request_via_meek(const char *body, const char *lyrebird, const char *state)
 {
@@ -100,6 +167,11 @@ static char *request_via_meek(const char *body, const char *lyrebird, const char
 
 int main(int argc, char **argv)
 {
+#ifdef G_OS_WIN32
+    g_auto(GStrv) utf8_argv = g_win32_get_command_line();
+    argc = g_strv_length(utf8_argv);
+    argv = utf8_argv;
+#endif
     if (argc != 4)
         return 2;
     g_autofree char *output = request(argv[1], NULL);

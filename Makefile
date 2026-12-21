@@ -1,5 +1,5 @@
 PREFIX ?= /usr
-VERSION ?= 0.2.3
+VERSION ?= 0.2.4
 LYREBIRD ?=
 PT_CONFIG ?=
 CC ?= cc
@@ -8,35 +8,66 @@ CXX ?= c++
 CXXFLAGS ?= -O2 -g
 WARN = -std=gnu17 -Wall -Wextra -Wpedantic -Werror
 COMMON = gio-2.0 json-glib-1.0
+PKG_CONFIG ?= pkg-config
+
+ifeq ($(WINDOWS),1)
+EXE = .exe
+QR_OBJECT = qr-bridges-win.o
+GUI = Mostik.exe
+PLATFORM = windows-platform.c
+PLATFORM_LIBS = -liphlpapi -lws2_32 -luser32
+GUI_LDFLAGS = -mwindows
+CAMERA = camera-win.cpp
+CAMERA_LIBS = -lmfplat -lmf -lmfreadwrite -lmfuuid -lole32
+EXTRAS = mostik-tor.exe
+MOAT_PKGS = $(COMMON)
+TEST_FIXTURES = test-windows-fixture.exe
+else
+GUI = mostik-gui
+QR_OBJECT = qr-bridges.o
+DISCORD = discord.c
+EXTRAS = libdiscordbypass.so
+MOAT_PKGS = gio-unix-2.0 $(COMMON)
+endif
 
 .PHONY: all test clean
-all: mostik-gui mostik-qr mostik-moat libdiscordbypass.so
+all: $(GUI) mostik-qr$(EXE) mostik-moat$(EXE) $(EXTRAS)
 
-mostik-gui: app.c language.c language.h camera.c camera.h camera-frame.h bridges.c bridges.h tor-control.c tor-control.h discord.c discord.h
-	$(CC) $(CPPFLAGS) -DMOSTIK_VERSION='"$(VERSION)"' $(CFLAGS) $(WARN) $(LDFLAGS) app.c language.c camera.c bridges.c tor-control.c discord.c -o $@ $$(pkg-config --cflags --libs gtk4 $(COMMON))
+$(GUI): app.c language.c language.h camera.c camera.h camera-frame.h bridges.c bridges.h tor-control.c tor-control.h windows-platform.h $(DISCORD) $(PLATFORM)
+	$(CC) $(CPPFLAGS) -DMOSTIK_VERSION='"$(VERSION)"' $(CFLAGS) $(WARN) $(LDFLAGS) $(GUI_LDFLAGS) $(filter %.c,$^) -o $@ $$($(PKG_CONFIG) --cflags --libs gtk4 $(COMMON)) $(PLATFORM_LIBS)
+
+mostik-tor.exe: tor-supervisor.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -municode $< -o $@
 
 VOICE_SOURCE = third_party/discord-linux-bypass
 libdiscordbypass.so: $(VOICE_SOURCE)/discord_bypass.c $(VOICE_SOURCE)/sockmgr.c $(VOICE_SOURCE)/sockmgr.h $(VOICE_SOURCE)/fake_blob.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wall -fPIC -shared $(filter %.c,$^) -o $@ -ldl -pthread
 
-mostik-moat: moat.c bridges.c bridges.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) moat.c bridges.c -o $@ $$(pkg-config --cflags --libs gio-unix-2.0 $(COMMON))
+mostik-moat$(EXE): moat.c bridges.c bridges.h $(PLATFORM)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) $(filter %.c,$^) -o $@ $$($(PKG_CONFIG) --cflags --libs $(MOAT_PKGS)) $(PLATFORM_LIBS)
 
-qr-bridges.o: bridges.c bridges.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c bridges.c -o $@ $$(pkg-config --cflags $(COMMON))
+$(QR_OBJECT): bridges.c bridges.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c bridges.c -o $@ $$($(PKG_CONFIG) --cflags $(COMMON))
 
-mostik-qr: qr.cpp qr-bridges.o bridges.h camera-frame.h
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -Wall -Wextra -Wpedantic -Werror $(LDFLAGS) qr.cpp qr-bridges.o -o $@ $$(pkg-config --cflags --libs gdk-pixbuf-2.0 zxing $(COMMON))
+mostik-qr$(EXE): qr.cpp $(QR_OBJECT) bridges.h camera-frame.h $(CAMERA) camera-win.h
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -Wall -Wextra -Wpedantic -Werror $(LDFLAGS) $(filter %.cpp %.o,$^) -o $@ $$($(PKG_CONFIG) --cflags --libs gdk-pixbuf-2.0 zxing $(COMMON)) $(CAMERA_LIBS)
 
-test-bridges: test-bridges.c bridges.c bridges.h tor-control.c tor-control.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) test-bridges.c bridges.c tor-control.c -o $@ $$(pkg-config --cflags --libs $(COMMON))
+test-bridges$(EXE): test-bridges.c bridges.c bridges.h tor-control.c tor-control.h $(PLATFORM)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) $(filter %.c,$^) -o $@ $$($(PKG_CONFIG) --cflags --libs $(COMMON)) $(PLATFORM_LIBS)
 
-test: all test-bridges
-	./test-bridges
+test-windows-fixture.exe: test-windows-fixture.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) -municode $< -o $@ -lws2_32
+
+test: all test-bridges$(EXE) $(TEST_FIXTURES)
+	./test-bridges$(EXE)
+ifeq ($(WINDOWS),1)
+	python3 test-windows.py
+else
 	python3 test-integration.py
+endif
 
 clean:
-	rm -f mostik-gui mostik-qr mostik-moat test-bridges qr-bridges.o libdiscordbypass.so
+	rm -f mostik-gui mostik-qr mostik-moat test-bridges qr-bridges.o qr-bridges-win.o libdiscordbypass.so Mostik.exe mostik-qr.exe mostik-moat.exe mostik-tor.exe test-bridges.exe test-windows-fixture.exe
 
 .PHONY: test-offline
 test-offline: all

@@ -4,10 +4,18 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gio/gio.h>
 #include <csignal>
+#ifdef G_OS_WIN32
+#include <glib/gwin32.h>
+#include <fcntl.h>
+#include <io.h>
+#include "camera-win.h"
+#else
 #include <sys/prctl.h>
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <memory>
+#include <glib/gstdio.h>
 #include <sys/stat.h>
 
 static char *decode(const ZXing::ImageView &image, bool exhaustive)
@@ -43,11 +51,13 @@ static char *decode(const ZXing::ImageView &image, bool exhaustive)
     return bridges_parse(lines->str);
 }
 
-static int scan_image(const char *path)
+static bool packet(char type, const void *payload, guint32 size);
+
+static int scan_image(const char *path, bool framed = false)
 {
-    struct stat info;
+    GStatBuf info;
     int width, height;
-    if (stat(path, &info) || !S_ISREG(info.st_mode) || info.st_size > 40 * 1024 * 1024 ||
+    if (g_stat(path, &info) || !S_ISREG(info.st_mode) || info.st_size > 40 * 1024 * 1024 ||
         !gdk_pixbuf_get_file_info(path, &width, &height) || width < 1 || height < 1 ||
         (guint64)width * height > 50000000)
         return 2;
@@ -61,7 +71,7 @@ static int scan_image(const char *path)
     g_autofree char *result = decode(image, true);
     if (!result)
         return 1;
-    return fputs(result, stdout) == EOF ? 2 : 0;
+    return (framed ? packet('B', result, strlen(result)) : fputs(result, stdout) != EOF) ? 0 : 2;
 }
 
 static bool packet(char type, const void *payload, guint32 size)
@@ -71,6 +81,7 @@ static bool packet(char type, const void *payload, guint32 size)
            fwrite(payload, 1, size, stdout) == size && fflush(stdout) == 0;
 }
 
+#ifndef G_OS_WIN32
 static void stop_with_parent(gpointer data)
 {
     pid_t parent = GPOINTER_TO_INT(data);
@@ -134,8 +145,41 @@ static int scan_camera(const char *device, bool test_video, bool high_resolution
     return status;
 }
 
+#else
+static int scan_camera(const char *device, bool test_video, bool high_resolution)
+{
+    if (test_video) {
+        if (!strcmp(device, "test-pattern"))
+            return 1;
+        return scan_image(device, true);
+    }
+    unsigned frame = 0;
+    int status = 2;
+    camera_windows_capture(device, high_resolution, [&](const guint8 *rgb) {
+        status = 1;
+        if (!packet('F', rgb, CAMERA_FRAME_SIZE))
+            return false;
+        if (++frame % 2)
+            return true;
+        ZXing::ImageView image(rgb, CAMERA_WIDTH, CAMERA_HEIGHT, ZXing::ImageFormat::RGB);
+        g_autofree char *result = decode(image, frame % 8 == 0);
+        if (!result)
+            return true;
+        status = packet('B', result, strlen(result)) ? 0 : 2;
+        return false;
+    });
+    return status;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef G_OS_WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+    g_auto(GStrv) utf8_argv = g_win32_get_command_line();
+    argc = g_strv_length(utf8_argv);
+    argv = utf8_argv;
+#endif
     if (argc != 3)
         return 2;
     if (!strcmp(argv[1], "image"))
