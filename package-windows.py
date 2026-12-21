@@ -75,7 +75,7 @@ def main():
 
         entry_points = []
         for name in ("Mostik.exe", "mostik-qr.exe", "mostik-moat.exe", "mostik-tor.exe",
-                     "style.css", "LICENSE", "WINDOWS.md"):
+                     "LICENSE", "WINDOWS.md"):
             target = root / name
             shutil.copy2(source / name, target)
             if target.suffix == ".exe":

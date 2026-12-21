@@ -111,6 +111,8 @@ static gboolean start_builtin(App *app, BridgeChoice mode);
 static gboolean next_smart_mode(App *app);
 static void sync_mode_selection(App *app, BridgeChoice choice);
 static void build_window_content(App *app);
+static void build_method_picker(App *app, GtkBox *parent);
+static GtkWidget *build_import_menu(App *app);
 static void settings_clicked(GtkButton *button, gpointer data);
 static void change_source(App *app, BridgeChoice choice);
 static void update_catalog_actions(App *app);
@@ -213,8 +215,10 @@ static void sync_connection_widgets(App *app)
     gboolean idle = phase == IDLE;
     gtk_label_set_text(GTK_LABEL(app->status), tr(phase == ONLINE && !app->usable ?
         "Checking SOCKS5…" : app->status_message));
-    gtk_stack_set_visible_child_name(GTK_STACK(app->method_stack), idle ? "choice" : "active");
-    gtk_label_set_text(GTK_LABEL(app->active_method), tr(mode_labels[app->current_mode]));
+    if (app->method_stack) {
+        gtk_stack_set_visible_child_name(GTK_STACK(app->method_stack), idle ? "choice" : "active");
+        gtk_label_set_text(GTK_LABEL(app->active_method), tr(mode_labels[app->current_mode]));
+    }
     update_catalog_actions(app);
     update_import_actions(app);
     update_details(app);
@@ -222,7 +226,11 @@ static void sync_connection_widgets(App *app)
     gtk_widget_set_sensitive(app->toggle, phase != STOPPING);
     gtk_button_set_label(GTK_BUTTON(app->toggle), tr(idle ? "Connect" :
                          phase == ONLINE ? "Disconnect" : "Cancel"));
+#ifdef G_OS_WIN32
+    gtk_widget_set_visible(app->progress, phase == STARTING);
+#else
     gtk_widget_set_opacity(app->progress, phase == STARTING ? 1 : 0);
+#endif
     gtk_accessible_update_state(GTK_ACCESSIBLE(app->progress), GTK_ACCESSIBLE_STATE_HIDDEN,
         phase != STARTING, -1);
 }
@@ -1987,7 +1995,8 @@ static void pick_source_clicked(GtkButton *button, gpointer data)
 static void update_catalog_actions(App *app)
 {
     gboolean can_fetch = !app->catalog_fetch && !app->helper && app->phase != STOPPING && app->phase != QR;
-    gtk_widget_set_sensitive(app->fetch, can_fetch);
+    if (app->fetch)
+        gtk_widget_set_sensitive(app->fetch, can_fetch);
 
     if (!app->catalog_status)
         return;
@@ -2029,6 +2038,12 @@ static void bridges_clicked(GtkButton *trigger, gpointer data)
         label(heading, "Bridge management", "state");
 
         GtkBox *body = scroll_page(page);
+#ifdef G_OS_WIN32
+        build_method_picker(app, body);
+        gtk_box_append(body, build_import_menu(app));
+        app->import_status = label(body, "", "muted");
+        update_import_actions(app);
+#endif
         app->bridge_text = label(body, "", "muted");
         GtkBox *tools = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 6));
         gtk_widget_add_css_class(GTK_WIDGET(tools), "connection");
@@ -2059,8 +2074,12 @@ static void bridges_clicked(GtkButton *trigger, gpointer data)
         gtk_stack_add_named(app->pages, app->bridge_page, "bridges");
     }
     gtk_stack_set_visible_child_name(app->pages, "bridges");
+#ifdef G_OS_WIN32
+    sync_connection_widgets(app);
+#else
     update_catalog_actions(app);
     update_bridge_page(app);
+#endif
     if (app->phase == ONLINE)
         control_refresh(app, FALSE);
 }
@@ -2080,9 +2099,11 @@ static void sync_mode_selection(App *app, BridgeChoice choice)
         else
             add_log(app, "Application", "Could not save settings.");
     }
-    app->saving_mode = TRUE;
-    gtk_drop_down_set_selected(GTK_DROP_DOWN(app->mode_picker), app->mode);
-    app->saving_mode = FALSE;
+    if (app->mode_picker) {
+        app->saving_mode = TRUE;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(app->mode_picker), app->mode);
+        app->saving_mode = FALSE;
+    }
 }
 
 static void mode_changed(GObject *picker, GParamSpec *param, gpointer data)
@@ -2094,53 +2115,18 @@ static void mode_changed(GObject *picker, GParamSpec *param, gpointer data)
         sync_mode_selection(app, choice);
 }
 
+#ifndef G_OS_WIN32
 static void main_fetch_clicked(GtkButton *button, gpointer data)
 {
     bridges_clicked(button, data);
     fetch_clicked(button, data);
 }
+#endif
 
-static void build_window_content(App *app)
+static void build_method_picker(App *app, GtkBox *parent)
 {
-    app->log_page = app->bridge_page = app->bridge_text = app->catalog_status = NULL;
-    app->log_buffer = NULL;
-    app->log_view = NULL;
-    app->log_scroll = NULL;
-    app->log_pin = 0;
-    GtkBox *page = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
-    app->pages = GTK_STACK(gtk_stack_new());
-    gtk_stack_set_hhomogeneous(app->pages, FALSE);
-    gtk_stack_set_vhomogeneous(app->pages, FALSE);
-    gtk_stack_add_named(app->pages, GTK_WIDGET(page), "connection");
-    gtk_window_set_child(app->window, GTK_WIDGET(app->pages));
-    GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
-    gtk_widget_add_css_class(GTK_WIDGET(heading), "top-bar");
-    gtk_box_append(page, GTK_WIDGET(heading));
-    GtkWidget *title = label(heading, "Mostik", "headline");
-    gtk_widget_set_hexpand(title, TRUE);
-    app->settings_button = button("Settings", "text-action", heading, G_CALLBACK(settings_clicked), app);
-    gtk_widget_set_hexpand(app->settings_button, FALSE);
-    GtkWidget *logs = button("Log", "text-action", heading, G_CALLBACK(logs_clicked), app);
-    gtk_widget_set_hexpand(logs, FALSE);
-    GtkBox *body = scroll_page(page);
-    GtkBox *card = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
-    gtk_widget_add_css_class(GTK_WIDGET(card), "connection");
-    gtk_box_append(body, GTK_WIDGET(card));
-    app->status = label(card, "Disconnected", "state");
-    g_autofree char *endpoint = g_strdup_printf("SOCKS5  ·  127.0.0.1:%d", app->port);
-    app->endpoint = label(card, endpoint, "endpoint");
-    gtk_label_set_selectable(GTK_LABEL(app->endpoint), TRUE);
-    app->monitor = label(card, "", "muted");
-    gtk_label_set_wrap(GTK_LABEL(app->monitor), FALSE);
-    gtk_label_set_ellipsize(GTK_LABEL(app->monitor), PANGO_ELLIPSIZE_END);
-    gtk_label_set_wrap(GTK_LABEL(app->status), FALSE);
-    gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
-    g_object_bind_property(app->monitor, "label", app->monitor, "tooltip-text", G_BINDING_SYNC_CREATE);
-    g_object_bind_property(app->status, "label", app->status, "tooltip-text", G_BINDING_SYNC_CREATE);
-    app->progress = gtk_progress_bar_new();
-    gtk_box_append(card, app->progress);
     GtkBox *method = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 4));
-    gtk_box_append(card, GTK_WIDGET(method));
+    gtk_box_append(parent, GTK_WIDGET(method));
     GtkWidget *method_label = label(method, "Connection method", "section");
     const char *names[G_N_ELEMENTS(mode_labels)];
     for (guint i = 0; i < G_N_ELEMENTS(names); i++)
@@ -2159,12 +2145,107 @@ static void build_window_content(App *app)
     gtk_stack_add_named(GTK_STACK(app->method_stack), app->active_method, "active");
     gtk_box_append(method, app->method_stack);
     g_signal_connect(app->mode_picker, "notify::selected", G_CALLBACK(mode_changed), app);
+}
+
+static GtkWidget *build_import_menu(App *app)
+{
+    GtkWidget *imports = gtk_menu_button_new();
+    gtk_widget_add_css_class(imports, "import-trigger");
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(imports), tr("Import"));
+    gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(imports), TRUE);
+    GtkWidget *popover = gtk_popover_new();
+    GtkBox *sources = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 2));
+    gtk_widget_add_css_class(GTK_WIDGET(sources), "import-menu");
+    gtk_popover_set_child(GTK_POPOVER(popover), GTK_WIDGET(sources));
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(imports), popover);
+    app->paste = button("Add bridge lines", "text-action", sources, G_CALLBACK(paste_clicked), app);
+    app->image = button("QR from image", "text-action", sources, G_CALLBACK(image_clicked), app);
+    app->camera = button("QR from camera", "text-action", sources, G_CALLBACK(camera_clicked), app);
+    g_signal_connect_swapped(app->paste, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    g_signal_connect_swapped(app->image, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    g_signal_connect_swapped(app->camera, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    return imports;
+}
+
+#ifdef G_OS_WIN32
+static void copy_proxy_address(GtkButton *trigger, gpointer data)
+{
+    App *app = data;
+    g_autofree char *address = g_strdup_printf("127.0.0.1:%d", app->port);
+    gdk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(trigger)), address);
+}
+#endif
+
+static void build_window_content(App *app)
+{
+    app->log_page = app->bridge_page = app->bridge_text = app->catalog_status = NULL;
+    app->log_buffer = NULL;
+    app->log_view = NULL;
+    app->log_scroll = NULL;
+    app->log_pin = 0;
+    app->method_stack = app->mode_picker = app->active_method = NULL;
+    app->image = app->camera = app->paste = app->import_status = NULL;
+    GtkBox *page = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+    app->pages = GTK_STACK(gtk_stack_new());
+    gtk_stack_set_hhomogeneous(app->pages, FALSE);
+    gtk_stack_set_vhomogeneous(app->pages, FALSE);
+    gtk_stack_add_named(app->pages, GTK_WIDGET(page), "connection");
+    gtk_window_set_child(app->window, GTK_WIDGET(app->pages));
+#ifndef G_OS_WIN32
+    GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
+    gtk_widget_add_css_class(GTK_WIDGET(heading), "top-bar");
+    gtk_box_append(page, GTK_WIDGET(heading));
+    GtkWidget *title = label(heading, "Mostik", "headline");
+    gtk_widget_set_hexpand(title, TRUE);
+    app->settings_button = button("Settings", "text-action", heading, G_CALLBACK(settings_clicked), app);
+    gtk_widget_set_hexpand(app->settings_button, FALSE);
+    GtkWidget *logs = button("Log", "text-action", heading, G_CALLBACK(logs_clicked), app);
+    gtk_widget_set_hexpand(logs, FALSE);
+#endif
+    GtkBox *body = scroll_page(page);
+    GtkBox *card = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
+    gtk_widget_add_css_class(GTK_WIDGET(card), "connection");
+    gtk_box_append(body, GTK_WIDGET(card));
+    app->status = label(card, "Disconnected", "state");
+    g_autofree char *endpoint = g_strdup_printf("SOCKS5  ·  127.0.0.1:%d", app->port);
+#ifdef G_OS_WIN32
+    GtkBox *proxy = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
+    gtk_box_append(card, GTK_WIDGET(proxy));
+    app->endpoint = label(proxy, endpoint, "endpoint");
+    gtk_widget_set_hexpand(app->endpoint, TRUE);
+    button("Copy address", "flat", proxy, G_CALLBACK(copy_proxy_address), app);
+#else
+    app->endpoint = label(card, endpoint, "endpoint");
+    app->monitor = label(card, "", "muted");
+    gtk_label_set_wrap(GTK_LABEL(app->monitor), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(app->monitor), PANGO_ELLIPSIZE_END);
+    g_object_bind_property(app->monitor, "label", app->monitor, "tooltip-text", G_BINDING_SYNC_CREATE);
+#endif
+    gtk_label_set_selectable(GTK_LABEL(app->endpoint), TRUE);
+#ifndef G_OS_WIN32
+    gtk_label_set_wrap(GTK_LABEL(app->status), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(app->status), PANGO_ELLIPSIZE_END);
+    g_object_bind_property(app->status, "label", app->status, "tooltip-text", G_BINDING_SYNC_CREATE);
+#endif
+    app->progress = gtk_progress_bar_new();
+    gtk_box_append(card, app->progress);
+#ifndef G_OS_WIN32
+    build_method_picker(app, card);
+#endif
+#ifdef G_OS_WIN32
+    app->toggle = button("Connect", "suggested-action", card, G_CALLBACK(toggle), app);
+    button("Open through Mostik", "flat", card, G_CALLBACK(windows_client_clicked), app);
+    GtkWidget *actions = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(actions), GTK_SELECTION_NONE);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(actions), 4);
+    gtk_box_append(body, actions);
+    button("Bridges", "flat", actions, G_CALLBACK(bridges_clicked), app);
+    button("Settings", "flat", actions, G_CALLBACK(settings_clicked), app);
+    button("Log", "flat", actions, G_CALLBACK(logs_clicked), app);
+#else
     app->toggle = button("Connect", "filled", card, G_CALLBACK(toggle), app);
     gtk_widget_set_halign(app->toggle, GTK_ALIGN_END);
     gtk_widget_add_css_class(app->toggle, "connection-toggle");
-#ifdef G_OS_WIN32
-    button("Open through Mostik", "outlined", card, G_CALLBACK(windows_client_clicked), app);
-#endif
 
     GtkBox *bridges = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
     gtk_widget_add_css_class(GTK_WIDGET(bridges), "connection");
@@ -2183,23 +2264,9 @@ static void build_window_content(App *app)
         g_autofree char *saved = load_bridges(app);
     }
 
-    GtkWidget *imports = gtk_menu_button_new();
-    gtk_widget_add_css_class(imports, "import-trigger");
-    gtk_menu_button_set_label(GTK_MENU_BUTTON(imports), tr("Import"));
-    gtk_menu_button_set_always_show_arrow(GTK_MENU_BUTTON(imports), TRUE);
-    GtkWidget *popover = gtk_popover_new();
-    GtkBox *sources = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 2));
-    gtk_widget_add_css_class(GTK_WIDGET(sources), "import-menu");
-    gtk_popover_set_child(GTK_POPOVER(popover), GTK_WIDGET(sources));
-    gtk_menu_button_set_popover(GTK_MENU_BUTTON(imports), popover);
-    gtk_flow_box_append(GTK_FLOW_BOX(actions), imports);
-    app->paste = button("Add bridge lines", "text-action", sources, G_CALLBACK(paste_clicked), app);
-    app->image = button("QR from image", "text-action", sources, G_CALLBACK(image_clicked), app);
-    app->camera = button("QR from camera", "text-action", sources, G_CALLBACK(camera_clicked), app);
-    g_signal_connect_swapped(app->paste, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
-    g_signal_connect_swapped(app->image, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
-    g_signal_connect_swapped(app->camera, "clicked", G_CALLBACK(gtk_popover_popdown), popover);
+    gtk_flow_box_append(GTK_FLOW_BOX(actions), build_import_menu(app));
     app->import_status = label(bridges, "", "muted");
+#endif
     sync_connection_widgets(app);
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress), app->percent / 100.0);
     gtk_window_set_focus(app->window, app->toggle);
@@ -2216,12 +2283,25 @@ static void activate(GtkApplication *gui, gpointer data)
     }
     app->window = GTK_WINDOW(gtk_application_window_new(gui));
     gtk_window_set_title(app->window, "Mostik");
+#ifdef G_OS_WIN32
+    gtk_window_set_default_size(app->window, 440, 280);
+#else
     gtk_window_set_default_size(app->window, 580, 600);
+#endif
     gtk_widget_add_css_class(GTK_WIDGET(app->window), "mostik-gui");
     g_signal_connect(app->window, "close-request", G_CALLBACK(close_window), app);
-    g_autofree char *css_path = find_asset(app, "share", "style.css");
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
+#ifdef G_OS_WIN32
+    gtk_css_provider_load_from_string(css,
+        ".mostik-gui .body, .mostik-gui .page-content, .mostik-gui .top-bar { padding: 14px; }"
+        ".mostik-gui .state { font-size: 1.2em; font-weight: bold; }"
+        ".mostik-gui .endpoint { font-family: monospace; }"
+        ".mostik-gui .bridge-row, .mostik-gui .list-header { padding: 4px 0; }"
+        ".mostik-gui .error { color: @error_color; }");
+#else
+    g_autofree char *css_path = find_asset(app, "share", "style.css");
     gtk_css_provider_load_from_path(css, css_path);
+#endif
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(app->window)),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
 
@@ -2229,10 +2309,14 @@ static void activate(GtkApplication *gui, gpointer data)
     build_window_content(app);
     set_monitor(app, "SOCKS5 check paused");
     gtk_window_present(app->window);
-    if (app->qr_file)
+    if (app->qr_file) {
+#ifdef G_OS_WIN32
+        bridges_clicked(NULL, app);
+#endif
         start_qr(app, app->qr_file);
-    else if (app->autoconnect)
+    } else if (app->autoconnect) {
         connect_selected(app, app->mode);
+    }
 }
 
 static gboolean country_valid(const char *country)
@@ -2506,6 +2590,9 @@ static void save_settings(GtkButton *button, gpointer data)
     gboolean autoconnect = gtk_switch_get_active(form->autoconnect);
     gboolean language_changed = russian != is_russian();
     g_autoptr(GKeyFile) settings = g_key_file_new();
+    gsize settings_size;
+    g_autofree char *previous_settings = g_key_file_to_data(app->settings, &settings_size, NULL);
+    g_key_file_load_from_data(settings, previous_settings, settings_size, G_KEY_FILE_KEEP_COMMENTS, NULL);
     g_key_file_set_string(settings, "Settings", "method", mode_ids[app->mode]);
     g_key_file_set_string(settings, "Settings", "language", russian ? "ru" : "en");
     g_key_file_set_integer(settings, "Settings", "port", app->port_override ?
@@ -2529,12 +2616,19 @@ static void save_settings(GtkButton *button, gpointer data)
     app->autoconnect = autoconnect;
     g_free(app->country);
     app->country = g_steal_pointer(&country);
-    g_autofree char *monitor = g_strdup(gtk_label_get_text(GTK_LABEL(app->monitor)));
+    g_autofree char *monitor = app->monitor ? g_strdup(gtk_label_get_text(GTK_LABEL(app->monitor))) : NULL;
+#ifdef G_OS_WIN32
+    gboolean bridges_open = app->bridge_page && gtk_stack_get_visible_child(app->pages) == app->bridge_page;
+#endif
     set_russian(russian);
     gtk_window_destroy(window);
     if (language_changed) {
         build_window_content(app);
         set_monitor(app, app->phase == IDLE ? "SOCKS5 check paused" : monitor);
+#ifdef G_OS_WIN32
+        if (bridges_open)
+            bridges_clicked(NULL, app);
+#endif
     }
     update_endpoint(app);
 }

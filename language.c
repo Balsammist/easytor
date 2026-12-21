@@ -78,6 +78,7 @@ static const struct { const char *english, *russian; } translations[] = {
     { "Connection stalled. Trying through the local proxy", "Подключение остановилось. Пробуем через локальный прокси" },
     { "Connection timed out after 90 seconds", "Время подключения истекло через 90 секунд" },
     { "Copy", "Копировать" },
+    { "Copy address", "Скопировать адрес" },
     { "Could not connect with this method. Try another method or edit your bridges.", "Не удалось подключиться этим способом. Выберите другой или измените список мостов." },
     { "Could not fetch and save bridges", "Не удалось получить и сохранить мосты" },
     { "Could not open the image.", "Не удалось открыть изображение." },
