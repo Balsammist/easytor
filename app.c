@@ -89,7 +89,7 @@ typedef struct {
     char *last_ok;
     gint64 probe_started;
     gboolean manual;
-    gboolean wanted, quitting, headless, failed, autoconnect;
+    gboolean wanted, quitting, headless, failed, autoconnect, verbose;
     gint percent;
     guint timer;
     Phase phase;
@@ -120,6 +120,7 @@ static void windows_client_clicked(GtkButton *button, gpointer data);
 #endif
 static void probe_after_network_change(App *app);
 static char *curl_program(App *app);
+static GSubprocess *spawn_curl(const char *const *args);
 #ifdef G_OS_WIN32
 static void launch_pending_client(App *app);
 #endif
@@ -130,6 +131,8 @@ static void add_log(App *app, const char *scope, const char *message)
     g_autoptr(GDateTime) now = g_date_time_new_now_local();
     g_autofree char *time = g_date_time_format(now, "%H:%M:%S");
     char *line = g_strdup_printf("%s  %s  %s\n", time, tr(scope), tr(message));
+    if (app->headless && app->verbose)
+        g_printerr("%s", line);
     g_queue_push_tail(&app->log, line);
     gboolean trim = g_queue_get_length(&app->log) > 400;
     if (trim)
@@ -833,11 +836,14 @@ static void run_probe(App *app, gboolean fallback)
     g_autofree char *curl = curl_program(app);
     const char *args[] = { curl, "-q", "--fail", "--silent", "--max-time", "10",
         "--connect-timeout", "5", "--max-filesize", "4096", "--proto", "=https",
-        "--noproxy", "", "--proxy", socks,
+#ifndef G_OS_WIN32
+        "--noproxy", "",
+#endif
+        "--proxy", socks,
         fallback ? "--output" : "--header", fallback ? NULL_DEVICE : "Accept: application/json",
         fallback ? "--write-out" : "https://check.torproject.org/api/ip",
         fallback ? "%{http_code}" : NULL, fallback ? "https://www.gstatic.com/generate_204" : NULL, NULL };
-    app->probe = g_subprocess_newv(args, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+    app->probe = spawn_curl(args);
     if (!app->probe) {
         probe_result(app, FALSE, fallback);
         return;
@@ -922,6 +928,20 @@ static char *curl_program(App *app)
 #endif
 }
 
+static GSubprocess *spawn_curl(const char *const *args)
+{
+    GSubprocessFlags flags = G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE;
+#ifdef G_OS_WIN32
+    /* The explicit SOCKS proxy must take precedence over inherited bypass lists. */
+    g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(flags);
+    g_subprocess_launcher_unsetenv(launcher, "NO_PROXY");
+    g_subprocess_launcher_unsetenv(launcher, "no_proxy");
+    return g_subprocess_launcher_spawnv(launcher, args, NULL);
+#else
+    return g_subprocess_newv(args, flags, NULL);
+#endif
+}
+
 static void start_tor(App *app, const char *bridges)
 {
     g_assert(bridges != NULL);
@@ -934,7 +954,17 @@ static void start_tor(App *app, const char *bridges)
         failure(app, "Tor or Lyrebird is missing. Install the Arch package or specify a Tor Expert Bundle.");
         return;
     }
+#ifdef G_OS_WIN32
+    /* Tor still uses Windows narrow file APIs for its data directory. */
+    g_autofree char *tor_state = g_win32_locale_filename_from_utf8(app->state);
+    if (!tor_state) {
+        failure(app, "Tor cannot use this state directory. Choose a different path with --state.");
+        return;
+    }
+    g_autofree char *data_dir = g_strconcat(tor_state, "/data", NULL);
+#else
     g_autofree char *data_dir = g_build_filename(app->state, "data", NULL);
+#endif
     g_autofree char *dir = tor_quote(data_dir);
 #ifndef G_OS_WIN32
     if (*bridges && strpbrk(transport, " \t#\\")) {
@@ -961,8 +991,15 @@ static void start_tor(App *app, const char *bridges)
             transport);
 #endif
     if (app->control_path) {
+#ifdef G_OS_WIN32
+        g_autofree char *port_file = g_strconcat(tor_state, "/control-port", NULL);
+        g_autofree char *cookie_file = g_strconcat(tor_state, "/control-cookie", NULL);
+        g_autofree char *socket_path = tor_quote(port_file);
+        g_autofree char *cookie_path = tor_quote(cookie_file);
+#else
         g_autofree char *socket_path = tor_quote(app->control_path);
         g_autofree char *cookie_path = tor_quote(app->cookie_path);
+#endif
         g_unlink(app->control_path);
         g_unlink(app->cookie_path);
 #ifdef G_OS_WIN32
@@ -988,6 +1025,7 @@ static void start_tor(App *app, const char *bridges)
         failure(app, "Could not write the Tor configuration.");
         return;
     }
+    g_autoptr(GError) launch_error = NULL;
     g_autoptr(GSubprocessLauncher) launch = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
     const char *proxy_variables[] = { "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
@@ -1003,15 +1041,19 @@ static void start_tor(App *app, const char *bridges)
     g_autofree char *directory = g_path_get_dirname(tor);
     g_autofree char *parent = g_strdup_printf("%ld", (long)getpid());
     g_autofree char *supervisor = find_asset(app, "lib", "mostik-tor.exe");
-    app->tor = g_subprocess_launcher_spawn(launch, NULL, supervisor, parent, tor, app->config, directory, NULL);
+    app->tor = g_subprocess_launcher_spawn(launch, &launch_error, supervisor, parent, tor, app->config, directory, NULL);
 #else
     if (app->bundle) {
         g_autofree char *lib = g_path_get_dirname(tor);
         g_subprocess_launcher_setenv(launch, "LD_LIBRARY_PATH", lib, TRUE);
     }
-    app->tor = g_subprocess_launcher_spawn(launch, NULL, tor, "-f", app->config, NULL);
+    app->tor = g_subprocess_launcher_spawn(launch, &launch_error, tor, "-f", app->config, NULL);
 #endif
     if (!app->tor) {
+        if (app->headless)
+            g_printerr("%s\n", launch_error->message);
+        else
+            add_log(app, "Tor", launch_error->message);
         g_unlink(app->config);
         failure(app, "Could not start Tor.");
         return;
@@ -1021,6 +1063,7 @@ static void start_tor(App *app, const char *bridges)
         gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app->progress), 0);
     display(app, STARTING, "Connecting to Tor…");
     app->output = g_data_input_stream_new(g_subprocess_get_stdout_pipe(app->tor));
+    g_data_input_stream_set_newline_type(app->output, G_DATA_STREAM_NEWLINE_TYPE_ANY);
     g_data_input_stream_read_line_async(app->output, G_PRIORITY_DEFAULT, NULL, tor_line, app);
     g_subprocess_wait_async(app->tor, NULL, tor_exited, app);
     arm_bootstrap_timer(app);
@@ -1140,9 +1183,12 @@ static GSubprocess *fetch_process(App *app, const char *transport, gboolean via_
     g_autofree char *curl = curl_program(app);
     const char *args[] = { curl, "-q", "--fail", "--silent", "--max-time", "12",
         "--max-filesize", "32768", "--proto", "=https", "--header", "Content-Type: application/json",
-        "--noproxy", "", "--proxy", proxy, "--data-binary", body,
+#ifndef G_OS_WIN32
+        "--noproxy", "",
+#endif
+        "--proxy", proxy, "--data-binary", body,
         "https://bridges.torproject.org/moat/circumvention/settings", NULL };
-    return g_subprocess_newv(args, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
+    return spawn_curl(args);
 }
 
 static void start_fetch(App *app)
@@ -2593,6 +2639,7 @@ int main(int argc, char **argv)
         { "discord-client", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_STRING, &discord_client, NULL, NULL },
 #endif
         { "headless", 0, 0, G_OPTION_ARG_NONE, &app.headless, "Connect without a window", NULL },
+        { "verbose", 0, 0, G_OPTION_ARG_NONE, &app.verbose, "Print the journal in headless mode", NULL },
         {0}
     };
     g_autoptr(GOptionContext) options = g_option_context_new(NULL);
@@ -2763,7 +2810,9 @@ int main(int argc, char **argv)
             g_main_loop_run(app.loop);
         g_main_loop_unref(app.loop);
     } else {
+#ifndef G_OS_WIN32
         g_setenv("GSK_RENDERER", "cairo", FALSE);
+#endif
         app.gui = gtk_application_new("io.github.balsammist.Mostik", G_APPLICATION_NON_UNIQUE);
         g_signal_connect(app.gui, "activate", G_CALLBACK(activate), &app);
         g_application_run(G_APPLICATION(app.gui), 1, argv);

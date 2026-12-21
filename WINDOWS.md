@@ -12,4 +12,4 @@
 
 В MSYS2 UCRT64 установите GTK 4, JSON-GLib, ZXing C++, GCC, pkgconf, make и Python. Выполните `make WINDOWS=1` из отдельного дерева сборки. Скрипт `package-windows.py` принимает каталог UCRT64, проверенный архив Tor Expert Bundle 16.0.4 и путь к выходному ZIP.
 
-Проверки выполняются через `make WINDOWS=1 test`. Для диагностики `Mostik.exe --headless --mode direct --state ПАПКА --port ПОРТ` запускает то же приложение без окна.
+Проверки выполняются через `make WINDOWS=1 test`. Для диагностики `Mostik.exe --headless --verbose --mode direct --state ПАПКА --port ПОРТ` запускает то же приложение без окна и выводит журнал. Если Tor сообщает, что не может открыть папку данных, для `--state` можно указать путь, который представим в системной кодировке Windows.

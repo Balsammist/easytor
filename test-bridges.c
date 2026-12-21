@@ -54,8 +54,17 @@ static void controller_status(void)
     g_assert_false(g_hash_table_contains(report, four));
 }
 
+#ifdef G_OS_WIN32
+#include <glib/gwin32.h>
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef G_OS_WIN32
+    g_auto(GStrv) utf8_argv = g_win32_get_command_line();
+    argc = g_strv_length(utf8_argv);
+    argv = utf8_argv;
+#endif
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/bridges/valid", valid);
     g_test_add_func("/bridges/invalid", invalid);

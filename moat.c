@@ -46,11 +46,12 @@ static char *request(const char *body, const char *proxy)
 #else
     const char *curl_path = "curl";
 #endif
-    g_autoptr(GSubprocess) curl = g_subprocess_launcher_spawn(launch, NULL, curl_path, "-q",
-        "--fail", "--silent", "--max-time", proxy ? "18" : "6",
-        "--max-filesize", "32768", "--proto", "=https", "--noproxy", proxy ? "" : "*",
-        "--proxy", proxy ? proxy : "", "--header", "Content-Type: application/json",
-        "--data-binary", body, "https://bridges.torproject.org/moat/circumvention/settings", NULL);
+    const char *args[] = { curl_path, "-q", "--fail", "--silent", "--max-time", proxy ? "18" : "6",
+        "--max-filesize", "32768", "--proto", "=https",
+        proxy ? "--proxy" : "--noproxy", proxy ? proxy : "*",
+        "--header", "Content-Type: application/json", "--data-binary", body,
+        "https://bridges.torproject.org/moat/circumvention/settings", NULL };
+    g_autoptr(GSubprocess) curl = g_subprocess_launcher_spawnv(launch, args, NULL);
     g_autofree char *output = NULL;
     if (!curl || !g_subprocess_communicate_utf8(curl, NULL, NULL, &output, NULL, NULL) ||
         !g_subprocess_get_successful(curl))

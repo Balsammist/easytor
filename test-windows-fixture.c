@@ -33,12 +33,10 @@ static int probe(int argc, wchar_t **argv)
 {
     static const wchar_t SOCKS[] = L"socks5h://127.0.0.1:";
     bool proxy = false;
-    bool ignore_no_proxy = false;
+    bool ignore_no_proxy = !_wgetenv(L"NO_PROXY") && !_wgetenv(L"no_proxy");
     for (int i = 1; i < argc - 1; i++) {
         if (!wcscmp(argv[i], L"--proxy") && !wcsncmp(argv[i + 1], SOCKS, sizeof SOCKS / sizeof *SOCKS - 1))
             proxy = true;
-        if (!wcscmp(argv[i], L"--noproxy") && !*argv[i + 1])
-            ignore_no_proxy = true;
     }
     if (!proxy || !ignore_no_proxy || get_pid(L"fail-pid") == get_pid(L"tor-pid"))
         return 28;

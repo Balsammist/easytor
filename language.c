@@ -18,6 +18,7 @@ static const struct { const char *english, *russian; } translations[] = {
     { "Discord integration component is missing.", "Компонент интеграции Discord отсутствует." },
     { "Discord integration is unavailable. Check Mostik settings.", "Интеграция Discord недоступна. Проверьте настройки Мостика." },
     { "Discord integration removed.", "Интеграция Discord удалена." },
+    { "Tor cannot use this state directory. Choose a different path with --state.", "Tor не может использовать эту папку данных. Укажите другую папку через --state." },
     { "Checking SOCKS5…", "Проверяем SOCKS5…" },
     { "Open through Mostik", "Открыть через Мостик" },
     { "Executable path for another client", "Путь к EXE другого клиента" },

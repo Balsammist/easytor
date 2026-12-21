@@ -48,9 +48,10 @@ def run(args):
     prefix = ["wine"] if args.wine else []
     app_exe = args.app.resolve() / "Mostik.exe"
     test_exe = args.fixture.resolve()
-    with tempfile.TemporaryDirectory(prefix="Мостик Test ") as name:
+    prefix_name = "Мостик Test " if args.wine else "Mostik Test "
+    with tempfile.TemporaryDirectory(prefix=prefix_name) as name:
         root = Path(name)
-        state = root / "Состояние с пробелами"
+        state = root / ("Состояние с пробелами" if args.wine else "State with spaces")
         state.mkdir()
         bundle = root / "Комплект Tor" / "tor"
         bundle.mkdir(parents=True)
@@ -63,6 +64,7 @@ def run(args):
         shutil.copyfile(test_exe, probe)
         env = dict(os.environ, MOSTIK_FIXTURE=windows_path(state, args.wine),
                    HTTPS_PROXY="http://127.0.0.1:1", TOR_PT_PROXY="socks5://127.0.0.1:1",
+                   NO_PROXY="*",
                    GIO_USE_NETWORK_MONITOR="base")
         inspect = prefix + [str(args.app.resolve() / "mostik-qr.exe")]
         command = prefix + [str(app_exe)]

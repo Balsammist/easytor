@@ -1,3 +1,10 @@
+# Mostik GUI 0.2.4 preview
+
+- Build the shared GTK interface for Windows 11 x64 with bundled Tor and Lyrebird.
+- Probe SOCKS5 after Windows route and interface changes, request fresh Tor circuits and restart the owned process tree on the same port if probes continue to fail.
+- Add Media Foundation camera capture and an Electron-compatible client launcher on Windows.
+- Linux regression tests and the Wine checks passed. Native Windows validation for Throne, the camera, Discord/Vesktop, Telegram reconnect and voice is pending.
+
 # Mostik GUI 0.2.3
 
 - Detect native Discord and Vesktop clients in Settings and install a reversible per-user launcher integration.

@@ -81,6 +81,11 @@ def main():
             if target.suffix == ".exe":
                 entry_points.append(target)
 
+        for name in ("gspawn-win64-helper.exe", "gspawn-win64-helper-console.exe"):
+            target = root / name
+            shutil.copy2(ucrt / "bin" / name, target)
+            entry_points.append(target)
+
         pixbuf = Path("lib/gdk-pixbuf-2.0/2.10.0")
         loaders = root / pixbuf / "loaders"
         loaders.mkdir(parents=True)
