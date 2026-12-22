@@ -1,5 +1,5 @@
-#ifndef MOSTIK_DISCORD_H
-#define MOSTIK_DISCORD_H
+#ifndef EASYTOR_DISCORD_H
+#define EASYTOR_DISCORD_H
 
 #include <gio/gio.h>
 
@@ -14,10 +14,10 @@ typedef struct {
 
 /* Lists native clients with launchers or saved integrations, ordered by client. */
 GPtrArray *discord_detect(const char *state);
-gboolean discord_set_installed(DiscordClient *client, const char *state, const char *mostik,
+gboolean discord_set_installed(DiscordClient *client, const char *state, const char *easytor,
                                gboolean install, GError **error);
 char *discord_bus_name(const char *state);
-int discord_launch(const char *id, const char *state, const char *mostik,
+int discord_launch(const char *id, const char *state, const char *easytor,
                    const char *library, char *const *uris);
 
 #endif

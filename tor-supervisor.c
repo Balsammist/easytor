@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-/* Own the process tree even if Mostik is terminated while Tor is starting. */
+/* Own the process tree even if EasyTor is terminated while Tor is starting. */
 int wmain(int argc, wchar_t **argv)
 {
     if (argc != 5 || wcschr(argv[2], L'"') || wcschr(argv[3], L'"'))

@@ -46,9 +46,9 @@ def free_port():
 
 def run(args):
     prefix = ["wine"] if args.wine else []
-    app_exe = args.app.resolve() / "Mostik.exe"
+    app_exe = args.app.resolve() / "EasyTor.exe"
     test_exe = args.fixture.resolve()
-    prefix_name = "Мостик Test " if args.wine else "Mostik Test "
+    prefix_name = "EasyTor Test " if args.wine else "EasyTor Test "
     with tempfile.TemporaryDirectory(prefix=prefix_name) as name:
         root = Path(name)
         state = root / ("Состояние с пробелами" if args.wine else "State with spaces")
@@ -62,11 +62,11 @@ def run(args):
         if probe.exists():
             raise AssertionError("Run fixtures in an app directory without a bundled curl.exe")
         shutil.copyfile(test_exe, probe)
-        env = dict(os.environ, MOSTIK_FIXTURE=windows_path(state, args.wine),
+        env = dict(os.environ, EASYTOR_FIXTURE=windows_path(state, args.wine),
                    HTTPS_PROXY="http://127.0.0.1:1", TOR_PT_PROXY="socks5://127.0.0.1:1",
                    NO_PROXY="*",
                    GIO_USE_NETWORK_MONITOR="base")
-        inspect = prefix + [str(args.app.resolve() / "mostik-qr.exe")]
+        inspect = prefix + [str(args.app.resolve() / "easytor-qr.exe")]
         command = prefix + [str(app_exe)]
         port = free_port()
         options = ["--headless", "--mode", "direct", "--check-interval", "1",
@@ -77,7 +77,7 @@ def run(args):
                                    env=env, capture_output=True, check=True, timeout=35)
             assert image.stdout.decode().strip() == BRIDGE, image.stdout
             print("QR PNG decoded from a path with Unicode and spaces", flush=True)
-            with (root / "mostik.log").open("wb") as log:
+            with (root / "easytor.log").open("wb") as log:
                 process = subprocess.Popen(command + options, env=env, stdout=log, stderr=log)
                 try:
                     pid_file = state / "tor-pid"
@@ -101,7 +101,7 @@ def run(args):
                     print("Live Tor with failed HTTPS renewed, restarted and kept the SOCKS port", flush=True)
                 finally:
                     if args.wine and process.poll() is None:
-                        subprocess.run(["wine", "taskkill", "/IM", "Mostik.exe", "/F"],
+                        subprocess.run(["wine", "taskkill", "/IM", "EasyTor.exe", "/F"],
                                        env=env, capture_output=True, timeout=15)
                     else:
                         process.kill()
@@ -114,7 +114,7 @@ def run(args):
                 wait_for(port_closed, "Tor survived forced GUI termination", timeout=15)
                 print("Forced GUI termination released the SOCKS port", flush=True)
         except Exception:
-            logfile = root / "mostik.log"
+            logfile = root / "easytor.log"
             if logfile.exists():
                 print(logfile.read_text(errors="replace"))
             raise

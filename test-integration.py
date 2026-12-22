@@ -10,7 +10,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent
-SCRATCH = Path(os.environ.get("MOSTIK_TEST_TMP", tempfile.gettempdir()))
+SCRATCH = Path(os.environ.get("EASYTOR_TEST_TMP", tempfile.gettempdir()))
 BRIDGE = "webtunnel 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://example.com/bridge"
 MOCK = r"""#!/usr/bin/env python3
 import os, pathlib, re, socket, sys
@@ -33,14 +33,14 @@ with socket.socket() as sock:
 
 class Integration(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="mostik-gui-test-", dir=SCRATCH)
+        temporary = tempfile.TemporaryDirectory(prefix="easytor-test-", dir=SCRATCH)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.image = self.root / "bridge.png"
         subprocess.run(["qrencode", "-o", self.image, "Bridge " + BRIDGE], check=True)
 
     def test_screenshot(self):
-        helper = ROOT / "mostik-qr"
+        helper = ROOT / "easytor-qr"
         result = subprocess.run([helper, "image", self.image], capture_output=True, check=True)
         self.assertEqual(result.stdout.decode(), BRIDGE + "\n")
         subprocess.run(["qrencode", "-o", self.image, "https://example.com/"], check=True)
@@ -50,7 +50,7 @@ class Integration(unittest.TestCase):
     def test_multiple_lines_in_one_qr(self):
         second = BRIDGE.replace("/bridge", "/other")
         subprocess.run(["qrencode", "-o", self.image, f"{BRIDGE}\n{second}"], check=True)
-        result = subprocess.run([ROOT / "mostik-qr", "image", self.image],
+        result = subprocess.run([ROOT / "easytor-qr", "image", self.image],
                                 capture_output=True, check=True)
         self.assertEqual(result.stdout.decode(), f"{BRIDGE}\n{second}\n")
 
@@ -60,7 +60,7 @@ class Integration(unittest.TestCase):
             occupied.listen()
             port = occupied.getsockname()[1]
             self.assertNotEqual(port, 9050)
-            result = subprocess.run([ROOT / "mostik-gui", "--headless", "--state",
+            result = subprocess.run([ROOT / "easytor", "--headless", "--state",
                                      self.root / "state", "--port", str(port)],
                                     capture_output=True, timeout=3)
         self.assertEqual(result.returncode, 1)
@@ -71,7 +71,7 @@ class Integration(unittest.TestCase):
         second = BRIDGE.replace("/bridge", "/other")
         encoded = json.dumps([BRIDGE, second])
         subprocess.run(["qrencode", "-s", "7", "-o", self.image, encoded], check=True)
-        helper = ROOT / "mostik-qr"
+        helper = ROOT / "easytor-qr"
         expected = f"{BRIDGE}\n{second}\n".encode()
         result = subprocess.run([helper, "image", self.image], capture_output=True, check=True)
         self.assertEqual(result.stdout, expected)
@@ -95,7 +95,7 @@ class Integration(unittest.TestCase):
     def test_inverted_screenshot(self):
         subprocess.run(["qrencode", "--foreground=FFFFFF", "--background=000000",
                         "-o", self.image, json.dumps([BRIDGE])], check=True)
-        result = subprocess.run([ROOT / "mostik-qr", "image", self.image],
+        result = subprocess.run([ROOT / "easytor-qr", "image", self.image],
                                 capture_output=True, check=True)
         self.assertEqual(result.stdout, (BRIDGE + "\n").encode())
 
@@ -190,7 +190,7 @@ print('{{"IsTor": true}}', end='')
             port = probe.getsockname()[1]
         self.assertNotEqual(port, 9050)
         state = self.root / "state"
-        command = [ROOT / "mostik-gui", "--headless", "--state", state, "--bundle", tor.parent]
+        command = [ROOT / "easytor", "--headless", "--state", state, "--bundle", tor.parent]
         if not use_saved_port:
             command.extend(["--port", str(port)])
         if state_files:
@@ -257,8 +257,8 @@ print('{{"IsTor": true}}', end='')
 
     def test_tor_ignores_legacy_proxy_environment(self):
         env = dict(os.environ, https_proxy="http://127.0.0.1:28080",
-                   MOSTIK_FALLBACK_SOCKS="127.0.0.1:28081",
-                   MOSTIK_UPSTREAM_SOCKS="127.0.0.1:28082")
+                   EASYTOR_FALLBACK_SOCKS="127.0.0.1:28081",
+                   EASYTOR_UPSTREAM_SOCKS="127.0.0.1:28082")
         mock = MOCK.replace('config = pathlib.Path', 'assert "https_proxy" not in os.environ\nconfig = pathlib.Path')
         process, port, state, _ = self.start_mock(["--qr-file", self.image], env=env, tor_script=mock)
         self.wait_online(process)
@@ -271,7 +271,7 @@ print('{{"IsTor": true}}', end='')
         second = BRIDGE.replace("/bridge", "/other")
         broken = BRIDGE[:BRIDGE.index("url=")] + "url= ver=0.0.1"
         subprocess.run(["qrencode", "-o", self.image, json.dumps([BRIDGE, broken, second])], check=True)
-        result = subprocess.run([ROOT / "mostik-qr", "image", self.image], capture_output=True, check=True)
+        result = subprocess.run([ROOT / "easytor-qr", "image", self.image], capture_output=True, check=True)
         self.assertEqual(result.stdout.decode(), f"{BRIDGE}\n{second}\n")
 
     def test_automatic_fetch_saves_bridges_before_verification(self):
@@ -337,8 +337,8 @@ else:
         curl.write_text("#!/bin/sh\nexit 22\n")
         curl.chmod(0o700)
         env = dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"])
-        env.pop("MOSTIK_FALLBACK_SOCKS", None)
-        env.pop("MOSTIK_UPSTREAM_SOCKS", None)
+        env.pop("EASYTOR_FALLBACK_SOCKS", None)
+        env.pop("EASYTOR_UPSTREAM_SOCKS", None)
         for key in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
             env.pop(key, None)
         mock = MOCK.replace('assert len(re.findall(r"^Bridge webtunnel ", config, re.M)) == 1',

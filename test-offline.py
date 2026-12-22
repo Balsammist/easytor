@@ -112,7 +112,7 @@ print('{{"IsTor": true}}', end='')
         time.sleep(4)
         after = attempts.read_text() if attempts.exists() else ""
         self.assertEqual(before, after, "SOCKS checks continued while offline")
-        self.assertIsNone(process.poll(), "Mostik quit while offline")
+        self.assertIsNone(process.poll(), "EasyTor quit while offline")
         self.assertEqual((state / "mock-pid").read_text(), pid)
 
         add_default_route()
@@ -129,7 +129,7 @@ print('{{"IsTor": true}}', end='')
 
 
 if __name__ == "__main__":
-    if os.environ.get("MOSTIK_ISOLATED_NETNS") != "1":
+    if os.environ.get("EASYTOR_ISOLATED_NETNS") != "1":
         raise SystemExit("Run through make test-offline to use an isolated namespace.")
     ip("link", "set", "lo", "up")
     ip("link", "add", "route0", "type", "dummy")

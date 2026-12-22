@@ -7,8 +7,8 @@
 #include <unistd.h>
 
 #define ENTRY G_KEY_FILE_DESKTOP_GROUP
-#define BUS_PATH "/io/github/balsammist/Mostik/Connection"
-#define BUS_INTERFACE "io.github.balsammist.Mostik.Connection"
+#define BUS_PATH "/io/github/balsammist/EasyTor/Connection"
+#define BUS_INTERFACE "io.github.balsammist.EasyTor.Connection"
 
 static const struct {
     const char *id, *name, *program, *config;
@@ -229,7 +229,7 @@ static char *autostart_source(const char *user, const char *id)
     return NULL;
 }
 
-gboolean discord_set_installed(DiscordClient *client, const char *state, const char *mostik,
+gboolean discord_set_installed(DiscordClient *client, const char *state, const char *easytor,
                                gboolean install, GError **error)
 {
     g_autofree char *autostart = g_build_filename(g_get_user_config_dir(), "autostart", client->id, NULL);
@@ -243,7 +243,7 @@ gboolean discord_set_installed(DiscordClient *client, const char *state, const c
             return FALSE;
         if (!launcher_unchanged(&desktop, saved) || !launcher_unchanged(&startup, saved)) {
             g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                                tr("The Discord launcher was changed outside Mostik."));
+                                tr("The Discord launcher was changed outside EasyTor."));
             return FALSE;
         }
         return restore_launcher(&desktop, saved, error) && restore_launcher(&startup, saved, error) &&
@@ -258,7 +258,7 @@ gboolean discord_set_installed(DiscordClient *client, const char *state, const c
         return FALSE;
     }
 
-    g_autofree char *binary = exec_quote(mostik);
+    g_autofree char *binary = exec_quote(easytor);
     g_autofree char *state_arg = exec_quote(state);
     g_autofree char *command = g_strdup_printf("%s --state %s --discord-client=%s --", binary, state_arg, client->id);
     g_autofree char *startup_source = autostart_source(autostart, client->id);
@@ -287,7 +287,7 @@ gboolean discord_set_installed(DiscordClient *client, const char *state, const c
 char *discord_bus_name(const char *state)
 {
     g_autofree char *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, state, -1);
-    return g_strconcat("io.github.balsammist.Mostik.Connection.s", digest, NULL);
+    return g_strconcat("io.github.balsammist.EasyTor.Connection.s", digest, NULL);
 }
 
 static void dismiss_error(GObject *dialog, GAsyncResult *result, gpointer loop)
@@ -346,7 +346,7 @@ static gboolean existing_client_conflicts(const char *id, const char *proxy)
         return FALSE;
     gboolean integrated = FALSE, correct_port = FALSE;
     for (const char *arg = cmdline; arg < cmdline + size; arg += strlen(arg) + 1) {
-        integrated |= g_str_equal(arg, "--mostik-discord-integration");
+        integrated |= g_str_equal(arg, "--easytor-discord-integration");
         correct_port |= g_str_equal(arg, proxy);
     }
     return !integrated || !correct_port;
@@ -358,7 +358,7 @@ static char *preload_path(const char *library)
         return g_strdup(library);
 
     /* The dynamic loader treats spaces and colons in LD_PRELOAD as separators. */
-    g_autofree char *directory = g_build_filename(g_get_user_runtime_dir(), "mostik-discord", NULL);
+    g_autofree char *directory = g_build_filename(g_get_user_runtime_dir(), "easytor-discord", NULL);
     struct stat status;
     if (strpbrk(directory, " :\t\r\n") || g_mkdir_with_parents(directory, 0700) ||
         lstat(directory, &status) || !S_ISDIR(status.st_mode) || status.st_uid != getuid() ||
@@ -376,7 +376,7 @@ static char *preload_path(const char *library)
     return g_steal_pointer(&path);
 }
 
-int discord_launch(const char *id, const char *state, const char *mostik,
+int discord_launch(const char *id, const char *state, const char *easytor,
                    const char *library, char *const *uris)
 {
     g_autoptr(GPtrArray) clients = discord_detect(state);
@@ -389,19 +389,19 @@ int discord_launch(const char *id, const char *state, const char *mostik,
         }
     }
     if (!client || !client->program || !g_file_test(library, G_FILE_TEST_IS_REGULAR))
-        return launch_error("Discord integration is unavailable. Check Mostik settings.");
+        return launch_error("Discord integration is unavailable. Check EasyTor settings.");
 
     g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
     if (!bus)
-        return launch_error("Could not reach the Mostik session.");
+        return launch_error("Could not reach the EasyTor session.");
     g_autofree char *name = discord_bus_name(state);
     g_autoptr(GVariant) response = connection_call(bus, name, "Connect");
     gboolean requested = response != NULL;
     if (!requested) {
         g_autoptr(GSubprocess) started = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL,
-                                                       mostik, "--state", state, "--connect", NULL);
+                                                       easytor, "--state", state, "--connect", NULL);
         if (!started)
-            return launch_error("Could not start Mostik.");
+            return launch_error("Could not start EasyTor.");
     }
     int port = 0;
     gint64 deadline = g_get_monotonic_time() + 120 * G_TIME_SPAN_SECOND;
@@ -412,14 +412,14 @@ int discord_launch(const char *id, const char *state, const char *mostik,
             if (port > 0)
                 break;
             if (port < 0)
-                return launch_error("Mostik could not connect. Open Mostik to check the connection.");
+                return launch_error("EasyTor could not connect. Open EasyTor to check the connection.");
         }
         g_usleep(350000);
         response = connection_call(bus, name, requested ? "GetPort" : "Connect");
         requested |= response != NULL;
     } while (g_get_monotonic_time() < deadline);
     if (port <= 0)
-        return launch_error("Mostik could not connect. Open Mostik to check the connection.");
+        return launch_error("EasyTor could not connect. Open EasyTor to check the connection.");
 
     g_autofree char *proxy = g_strdup_printf("--proxy-server=socks5://127.0.0.1:%d", port);
     if (existing_client_conflicts(id, proxy))
@@ -428,7 +428,7 @@ int discord_launch(const char *id, const char *state, const char *mostik,
     g_autoptr(GPtrArray) args = g_ptr_array_new();
     g_ptr_array_add(args, client->program);
     g_ptr_array_add(args, proxy);
-    g_ptr_array_add(args, "--mostik-discord-integration");
+    g_ptr_array_add(args, "--easytor-discord-integration");
     for (guint i = 0; uris && uris[i]; i++)
         if (g_str_has_prefix(uris[i], "discord://") || g_str_equal(uris[i], "--start-minimized"))
             g_ptr_array_add(args, uris[i]);

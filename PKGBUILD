@@ -1,10 +1,10 @@
 # Maintainer: Balsammist <217761300+Balsammist@users.noreply.github.com>
-pkgname=mostik-gui
+pkgname=easytor
 pkgver=0.2.3
 pkgrel=2
 pkgdesc='GTK desktop client for Tor with bridge management and local SOCKS5'
 arch=('x86_64')
-url='https://github.com/Balsammist/mostik-gui'
+url='https://github.com/Balsammist/easytor'
 license=('GPL-3.0-only' 'MIT' 'BSD-3-Clause' 'custom:Lyrebird-notices')
 depends=('curl' 'gcc-libs' 'gdk-pixbuf2' 'glib2' 'glibc' 'gtk4' 'json-glib' 'tor' 'zxing-cpp')
 makedepends=('pkgconf')
@@ -16,7 +16,7 @@ _bundle="tor-expert-bundle-linux-x86_64-${_bundle_version}.tar.gz"
 source=("${pkgname}-${pkgver}.tar.gz"
         "https://archive.torproject.org/tor-package-archive/torbrowser/${_bundle_version}/${_bundle}")
 noextract=("${_bundle}")
-sha256sums=('ee3cd181f46e9cfab0a65bb0e3e55962d24d0158fcf85145cf7b32c84b41a72d'
+sha256sums=('edb5acd53bfafa0126966a5278f4cd821cc6f01f86ce14c168a2cfe814d19c79'
             'a5ac5838df392c793e98170ff86b4de01d85e9ac11a6471e5c8b6b60c83fc6c7')
 
 prepare() {
@@ -34,7 +34,7 @@ build() {
 
 check() {
     cd "${srcdir}/${pkgname}-${pkgver}"
-    MOSTIK_TEST_TMP="$srcdir" GIO_USE_NETWORK_MONITOR=base make test
+    EASYTOR_TEST_TMP="$srcdir" GIO_USE_NETWORK_MONITOR=base make test
 }
 
 package() {

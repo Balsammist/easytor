@@ -1,4 +1,4 @@
-name: Mostik builds
+name: EasyTor builds
 
 on:
   push:
@@ -28,14 +28,14 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#v}; fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           make -j2 VERSION="$version" test
-          git archive --prefix="mostik-gui-$version/" HEAD | gzip -n > "mostik-gui-$version.tar.gz"
-          source_hash=$(sha256sum "mostik-gui-$version.tar.gz" | cut -d ' ' -f 1)
+          git archive --prefix="easytor-$version/" HEAD | gzip -n > "easytor-$version.tar.gz"
+          source_hash=$(sha256sum "easytor-$version.tar.gz" | cut -d ' ' -f 1)
           sed -i "s/^pkgver=.*/pkgver=$version/;s/^sha256sums=('[a-f0-9]*/sha256sums=('$source_hash/" PKGBUILD
           useradd --create-home builder
           chown -R builder:builder .
           runuser -u builder -- env GIO_USE_NETWORK_MONITOR=base makepkg --noconfirm
           mkdir release
-          cp -- mostik-gui-*.pkg.tar.zst "mostik-gui-$version.tar.gz" release/
+          cp -- easytor-*.pkg.tar.zst "easytor-$version.tar.gz" release/
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
@@ -77,10 +77,10 @@ jobs:
           gpg --batch --import tor-signing-key
           gpg --batch --export EF6E286DDA85EA2A4BA7DE684E2C6E8793298290 > tor-signing.gpg
           gpgv --keyring "$PWD/tor-signing.gpg" "$bundle.asc" "$bundle"
-          python3 package-windows.py /ucrt64 "$bundle" release/Mostik-Windows-x64-Portable.zip
+          python3 package-windows.py /ucrt64 "$bundle" release/EasyTor-Windows-x64-Portable.zip
           stage=$(mktemp -d)
-          python3 -m zipfile -e release/Mostik-Windows-x64-Portable.zip "$stage/Проверка ZIP"
-          python3 test-windows.py --app "$stage/Проверка ZIP/Mostik"
+          python3 -m zipfile -e release/EasyTor-Windows-x64-Portable.zip "$stage/Проверка ZIP"
+          python3 test-windows.py --app "$stage/Проверка ZIP/EasyTor"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
@@ -117,16 +117,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $archive = 'Mostik-Windows-x64-Portable.zip'
+          $archive = 'EasyTor-Windows-x64-Portable.zip'
           gh release download "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --pattern "$archive" --pattern SHA256SUMS
           if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
           $expected = ((Get-Content SHA256SUMS | Where-Object { $_.EndsWith("  $archive") }) -split '\s+')[0]
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP checksum mismatch' }
-          Expand-Archive $archive -DestinationPath 'Mostik download test'
-          $exe = 'Mostik download test\Mostik\Mostik.exe'
+          Expand-Archive $archive -DestinationPath 'EasyTor download test'
+          $exe = 'EasyTor download test\EasyTor\EasyTor.exe'
           $app = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -Wait -RedirectStandardOutput version.txt
-          if ($app.ExitCode -ne 0 -or (Get-Content version.txt) -ne "mostik-gui $($env:GITHUB_REF_NAME.Substring(1))") {
-            throw 'Downloaded Mostik executable failed the version check'
+          if ($app.ExitCode -ne 0 -or (Get-Content version.txt) -ne "easytor $($env:GITHUB_REF_NAME.Substring(1))") {
+            throw 'Downloaded EasyTor executable failed the version check'
           }
 
   publish:

@@ -1,5 +1,5 @@
-/mostik-gui
-/mostik-qr
+/easytor
+/easytor-qr
 /test-bridges
 /*.o
 /__pycache__/
@@ -8,10 +8,10 @@
 /src/
 *.pkg.tar.*
 
-mostik-moat
+easytor-moat
 
-/Mostik.exe
-/mostik-*.exe
+/EasyTor.exe
+/easytor-*.exe
 /test-bridges.exe
 /qr-bridges-win.o
 /test-windows-fixture.exe

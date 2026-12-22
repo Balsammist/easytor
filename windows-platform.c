@@ -142,6 +142,6 @@ gboolean windows_control_owner(GSocketConnection *connection, gint64 supervisor)
 
 void windows_show_start_error(void)
 {
-    MessageBoxW(NULL, L"The Mostik state directory is already in use or inaccessible.",
-                L"Mostik", MB_OK | MB_ICONWARNING);
+    MessageBoxW(NULL, L"The EasyTor state directory is already in use or inaccessible.",
+                L"EasyTor", MB_OK | MB_ICONWARNING);
 }

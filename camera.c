@@ -195,11 +195,11 @@ CameraScan *camera_scan_start(GtkWindow *parent, const char *helper, const char 
     scan->data = data;
     scan->done = done;
     scan->window = GTK_WINDOW(gtk_window_new());
-    gtk_window_set_title(scan->window, tr("Camera · Mostik"));
+    gtk_window_set_title(scan->window, tr("Camera · EasyTor"));
     gtk_window_set_default_size(scan->window, 520, 460);
     gtk_window_set_transient_for(scan->window, parent);
     gtk_window_set_modal(scan->window, TRUE);
-    gtk_widget_add_css_class(GTK_WIDGET(scan->window), "mostik-gui");
+    gtk_widget_add_css_class(GTK_WIDGET(scan->window), "easytor");
     g_signal_connect(scan->window, "close-request", G_CALLBACK(close_camera), scan);
     GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
     gtk_widget_add_css_class(GTK_WIDGET(body), "body");

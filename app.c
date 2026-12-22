@@ -912,7 +912,7 @@ static char *find_asset(App *app, const char *directory, const char *name)
     if (g_file_test(local, G_FILE_TEST_IS_REGULAR))
         return local;
     g_free(local);
-    return g_build_filename(app->prefix, directory, "mostik-gui", name, NULL);
+    return g_build_filename(app->prefix, directory, "easytor", name, NULL);
 }
 
 static char *curl_program(App *app)
@@ -1040,7 +1040,7 @@ static void start_tor(App *app, const char *bridges)
 #ifdef G_OS_WIN32
     g_autofree char *directory = g_path_get_dirname(tor);
     g_autofree char *parent = g_strdup_printf("%ld", (long)getpid());
-    g_autofree char *supervisor = find_asset(app, "lib", "mostik-tor.exe");
+    g_autofree char *supervisor = find_asset(app, "lib", "easytor-tor.exe");
     app->tor = g_subprocess_launcher_spawn(launch, &launch_error, supervisor, parent, tor, app->config, directory, NULL);
 #else
     if (app->bundle) {
@@ -1172,7 +1172,7 @@ static GSubprocess *fetch_process(App *app, const char *transport, gboolean via_
     g_autofree char *body = g_strdup_printf("{\"country\":\"%s\",\"transports\":[%s]}",
         app->country, transport);
     if (!via_tor) {
-        g_autofree char *helper = find_asset(app, "lib", "mostik-moat" EXE);
+        g_autofree char *helper = find_asset(app, "lib", "easytor-moat" EXE);
         g_autofree char *lyrebird = app->bundle ?
             g_build_filename(app->bundle, "tor", "pluggable_transports", "lyrebird" EXE, NULL) :
             find_asset(app, "lib", "lyrebird" EXE);
@@ -1302,7 +1302,7 @@ static void qr_finished(GObject *source, GAsyncResult *result, gpointer data)
 
 static void start_qr(App *app, const char *target)
 {
-    g_autofree char *helper = find_asset(app, "lib", "mostik-qr" EXE);
+    g_autofree char *helper = find_asset(app, "lib", "easytor-qr" EXE);
     const char *args[] = { helper, "image", target, NULL };
     if (app->headless) {
         run_helper(app, args, QR, "Reading QR code from image…");
@@ -1411,7 +1411,7 @@ static void connect_selected(App *app, BridgeChoice choice)
     g_clear_pointer(&app->active_bridges, g_free);
     if (choice >= PICK_DIRECT && choice <= PICK_MEEK) {
         if (!start_builtin(app, choice))
-            failure(app, "Built-in bridge settings are missing. Reinstall Mostik or update the Tor Expert Bundle.");
+            failure(app, "Built-in bridge settings are missing. Reinstall EasyTor or update the Tor Expert Bundle.");
         return;
     }
     g_autofree char *bridges = NULL;
@@ -1509,7 +1509,7 @@ static void camera_clicked(GtkButton *button, gpointer data)
     App *app = data;
     if (!can_import(app))
         return;
-    g_autofree char *helper = find_asset(app, "lib", "mostik-qr" EXE);
+    g_autofree char *helper = find_asset(app, "lib", "easytor-qr" EXE);
     app->scan = camera_scan_start(app->window, helper, app->device, camera_finished, app);
     import_notice(app, app->scan ? "Scanning QR code from camera…" : "Could not start the camera.");
     update_import_actions(app);
@@ -1626,7 +1626,7 @@ static void save_pasted(GtkButton *button, gpointer data)
 
 static GtkBox *dialog_body(GtkWindow *window)
 {
-    gtk_widget_add_css_class(GTK_WIDGET(window), "mostik-gui");
+    gtk_widget_add_css_class(GTK_WIDGET(window), "easytor");
     gtk_widget_add_css_class(GTK_WIDGET(window), "detail-window");
     GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
     gtk_widget_add_css_class(GTK_WIDGET(body), "body");
@@ -2116,7 +2116,7 @@ static void build_window_content(App *app)
     GtkBox *heading = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
     gtk_widget_add_css_class(GTK_WIDGET(heading), "top-bar");
     gtk_box_append(page, GTK_WIDGET(heading));
-    GtkWidget *title = label(heading, "Mostik", "headline");
+    GtkWidget *title = label(heading, "EasyTor", "headline");
     gtk_widget_set_hexpand(title, TRUE);
     app->settings_button = button("Settings", "text-action", heading, G_CALLBACK(settings_clicked), app);
     gtk_widget_set_hexpand(app->settings_button, FALSE);
@@ -2163,7 +2163,7 @@ static void build_window_content(App *app)
     gtk_widget_set_halign(app->toggle, GTK_ALIGN_END);
     gtk_widget_add_css_class(app->toggle, "connection-toggle");
 #ifdef G_OS_WIN32
-    button("Open through Mostik", "outlined", card, G_CALLBACK(windows_client_clicked), app);
+    button("Open through EasyTor", "outlined", card, G_CALLBACK(windows_client_clicked), app);
 #endif
 
     GtkBox *bridges = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
@@ -2215,9 +2215,9 @@ static void activate(GtkApplication *gui, gpointer data)
         return;
     }
     app->window = GTK_WINDOW(gtk_application_window_new(gui));
-    gtk_window_set_title(app->window, "Mostik");
+    gtk_window_set_title(app->window, "EasyTor");
     gtk_window_set_default_size(app->window, 580, 600);
-    gtk_widget_add_css_class(GTK_WIDGET(app->window), "mostik-gui");
+    gtk_widget_add_css_class(GTK_WIDGET(app->window), "easytor");
     g_signal_connect(app->window, "close-request", G_CALLBACK(close_window), app);
     g_autofree char *css_path = find_asset(app, "share", "style.css");
     g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
@@ -2350,12 +2350,12 @@ static void windows_client_clicked(GtkButton *source, gpointer data)
     (void)source;
     App *app = data;
     GtkWindow *window = GTK_WINDOW(gtk_window_new());
-    gtk_window_set_title(window, tr("Open through Mostik"));
+    gtk_window_set_title(window, tr("Open through EasyTor"));
     gtk_window_set_default_size(window, 440, -1);
     gtk_window_set_transient_for(window, app->window);
     gtk_window_set_destroy_with_parent(window, TRUE);
     gtk_window_set_modal(window, TRUE);
-    gtk_widget_add_css_class(GTK_WIDGET(window), "mostik-gui");
+    gtk_widget_add_css_class(GTK_WIDGET(window), "easytor");
     GtkBox *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 10));
     gtk_widget_add_css_class(GTK_WIDGET(body), "body");
     gtk_window_set_child(window, GTK_WIDGET(body));
@@ -2406,11 +2406,11 @@ static guint register_connection(App *app, GDBusConnection *bus, guint *object)
         return 0;
     static const GDBusInterfaceVTable methods = { .method_call = connection_method };
     g_autoptr(GDBusNodeInfo) node = g_dbus_node_info_new_for_xml(
-        "<node><interface name='io.github.balsammist.Mostik.Connection'>"
+        "<node><interface name='io.github.balsammist.EasyTor.Connection'>"
         "<method name='Connect'><arg type='i' direction='out'/></method>"
         "<method name='GetPort'><arg type='i' direction='out'/></method>"
         "</interface></node>", NULL);
-    *object = g_dbus_connection_register_object(bus, "/io/github/balsammist/Mostik/Connection",
+    *object = g_dbus_connection_register_object(bus, "/io/github/balsammist/EasyTor/Connection",
                                                 node->interfaces[0], &methods, app, NULL, NULL);
     if (!*object)
         return 0;
@@ -2581,7 +2581,7 @@ static void settings_clicked(GtkButton *trigger, gpointer data)
         label(body, "Locked fields are set by launch arguments.", "muted");
     GtkBox *startup = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12));
     gtk_box_append(body, GTK_WIDGET(startup));
-    GtkWidget *startup_label = label(startup, "Connect when Mostik opens", "section");
+    GtkWidget *startup_label = label(startup, "Connect when EasyTor opens", "section");
     gtk_widget_set_hexpand(startup_label, TRUE);
     form->autoconnect = GTK_SWITCH(gtk_switch_new());
     gtk_switch_set_active(form->autoconnect,
@@ -2660,7 +2660,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (print_version) {
-        g_print("mostik-gui %s\n", MOSTIK_VERSION);
+        g_print("easytor %s\n", EASYTOR_VERSION);
         return 0;
     }
     if (app.port_override == G_MININT)
@@ -2695,9 +2695,9 @@ int main(int argc, char **argv)
         app.state = absolute;
     } else {
 #ifdef G_OS_WIN32
-        app.state = g_build_filename(g_get_user_data_dir(), "Mostik", NULL);
+        app.state = g_build_filename(g_get_user_data_dir(), "EasyTor", NULL);
 #else
-        app.state = g_build_filename(g_get_user_state_dir(), "mostik-gui", NULL);
+        app.state = g_build_filename(g_get_user_state_dir(), "easytor", NULL);
 #endif
     }
 #ifdef G_OS_WIN32
@@ -2707,7 +2707,7 @@ int main(int argc, char **argv)
         g_mkdir_with_parents(app.state, 0700) || !(app.lock = windows_state_lock(app.state))) {
         if (!app.headless)
             windows_show_start_error();
-        g_printerr("The Mostik state directory is already in use or inaccessible.\n");
+        g_printerr("The EasyTor state directory is already in use or inaccessible.\n");
         return 2;
     }
 #else
@@ -2739,7 +2739,7 @@ int main(int argc, char **argv)
     g_autofree char *lock_path = g_build_filename(app.state, "instance.lock", NULL);
     app.lock = open(lock_path, O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
     if (app.lock < 0 || flock(app.lock, LOCK_EX | LOCK_NB)) {
-        g_printerr("The Mostik state directory is already in use or inaccessible.\n");
+        g_printerr("The EasyTor state directory is already in use or inaccessible.\n");
         return 2;
     }
 #endif
@@ -2825,7 +2825,7 @@ int main(int argc, char **argv)
         }
 #endif
         g_setenv("GSK_RENDERER", "cairo", FALSE);
-        app.gui = gtk_application_new("io.github.balsammist.Mostik", G_APPLICATION_NON_UNIQUE);
+        app.gui = gtk_application_new("io.github.balsammist.EasyTor", G_APPLICATION_NON_UNIQUE);
         g_signal_connect(app.gui, "activate", G_CALLBACK(activate), &app);
         g_application_run(G_APPLICATION(app.gui), 1, argv);
         g_object_unref(app.gui);

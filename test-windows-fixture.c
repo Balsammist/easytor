@@ -9,7 +9,7 @@
 
 static FILE *fixture_file(const wchar_t *name, const wchar_t *mode)
 {
-    const wchar_t *root = _wgetenv(L"MOSTIK_FIXTURE");
+    const wchar_t *root = _wgetenv(L"EASYTOR_FIXTURE");
     wchar_t path[32768];
     if (!root)
         return NULL;

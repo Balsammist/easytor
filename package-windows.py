@@ -66,15 +66,15 @@ def main():
             raise ValueError("Tor Expert Bundle SHA-256 mismatch")
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="mostik-package-", dir=output.parent) as directory:
+    with tempfile.TemporaryDirectory(prefix="easytor-package-", dir=output.parent) as directory:
         stage = Path(directory)
-        root = stage / "Mostik"
+        root = stage / "EasyTor"
         root.mkdir()
         with tarfile.open(args.tor_archive) as archive:
             archive.extractall(root, filter="data")
 
         entry_points = []
-        for name in ("Mostik.exe", "mostik-qr.exe", "mostik-moat.exe", "mostik-tor.exe",
+        for name in ("EasyTor.exe", "easytor-qr.exe", "easytor-moat.exe", "easytor-tor.exe",
                      "style.css", "LICENSE", "WINDOWS.md"):
             target = root / name
             shutil.copy2(source / name, target)
@@ -109,7 +109,7 @@ def main():
         subprocess.run([args.schema_tool, str(schemas)], check=True)
         (root / "TOR-VERSION.txt").write_text(
             f"Tor Expert Bundle 16.0.4 (Windows x64)\nSHA-256 {digest}\n", encoding="utf-8")
-        archive = shutil.make_archive(str(stage / "archive"), "zip", stage, "Mostik")
+        archive = shutil.make_archive(str(stage / "archive"), "zip", stage, "EasyTor")
         os.replace(archive, output)
 
 
