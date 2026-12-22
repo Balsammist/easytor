@@ -11,7 +11,7 @@ import threading
 import time
 
 PROJECT = Path(__file__).resolve().parent
-SCRATCH = Path(os.environ.get("MOSTIK_TEST_TMP", tempfile.gettempdir()))
+SCRATCH = Path(os.environ.get("EASYTOR_TEST_TMP", tempfile.gettempdir()))
 
 
 def process_tree(pid):
@@ -90,8 +90,8 @@ def main():
         test.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         test.bind(("127.0.0.1", args.port))
     report = {"port": args.port, "headless": args.headless}
-    with tempfile.TemporaryDirectory(dir=SCRATCH, prefix="mostik-gui-live-") as directory:
-        process = subprocess.Popen([PROJECT / "mostik-gui", "--state", directory,
+    with tempfile.TemporaryDirectory(dir=SCRATCH, prefix="easytor-live-") as directory:
+        process = subprocess.Popen([PROJECT / "easytor", "--state", directory,
                                    "--port", str(args.port),
                                    "--headless" if args.headless else "--connect"])
         finished = threading.Event()

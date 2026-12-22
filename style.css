@@ -1,67 +1,67 @@
 /* Material 3 color roles, a dark scheme. */
-@define-color mostik_surface #141218;
-@define-color mostik_surface_container #211f26;
-@define-color mostik_surface_high #2b2930;
-@define-color mostik_on_surface #e6e1e9;
-@define-color mostik_on_surface_variant #cac4d0;
-@define-color mostik_primary #d0bcff;
-@define-color mostik_on_primary #381e72;
-@define-color mostik_outline #958e9d;
+@define-color easytor_surface #141218;
+@define-color easytor_surface_container #211f26;
+@define-color easytor_surface_high #2b2930;
+@define-color easytor_on_surface #e6e1e9;
+@define-color easytor_on_surface_variant #cac4d0;
+@define-color easytor_primary #d0bcff;
+@define-color easytor_on_primary #381e72;
+@define-color easytor_outline #958e9d;
 
-window.mostik-gui {
-    background-color: @mostik_surface;
-    color: @mostik_on_surface;
+window.easytor {
+    background-color: @easytor_surface;
+    color: @easytor_on_surface;
     font-family: "Roboto", "Noto Sans", sans-serif;
     font-size: 14px;
 }
-.mostik-gui .body, .mostik-gui .page-content { padding: 16px; }
-.mostik-gui .page-content,
-.mostik-gui scrolledwindow > viewport { background-color: @mostik_surface; }
-.mostik-gui popover > contents {
-    background-color: @mostik_surface_high;
-    color: @mostik_on_surface;
+.easytor .body, .easytor .page-content { padding: 16px; }
+.easytor .page-content,
+.easytor scrolledwindow > viewport { background-color: @easytor_surface; }
+.easytor popover > contents {
+    background-color: @easytor_surface_high;
+    color: @easytor_on_surface;
     border-radius: 12px;
 }
-.mostik-gui .import-menu { padding: 4px; }
-.mostik-gui .top-bar { padding: 8px 16px; background-color: @mostik_surface_container; }
-.mostik-gui .active-method { padding: 0 12px; color: @mostik_on_surface; }
-.mostik-gui .list-header { padding: 12px; }
-.mostik-gui .bridge-row {
+.easytor .import-menu { padding: 4px; }
+.easytor .top-bar { padding: 8px 16px; background-color: @easytor_surface_container; }
+.easytor .active-method { padding: 0 12px; color: @easytor_on_surface; }
+.easytor .list-header { padding: 12px; }
+.easytor .bridge-row {
     min-height: 64px;
     padding: 4px 12px;
-    border-top: 1px solid alpha(@mostik_outline, 0.26);
+    border-top: 1px solid alpha(@easytor_outline, 0.26);
 }
-.mostik-gui .bridge-row:hover { background-color: alpha(@mostik_on_surface, 0.08); }
-.mostik-gui .bridge-row checkbutton { min-width: 40px; min-height: 40px; }
-.mostik-gui checkbutton check:checked {
-    background: @mostik_primary;
-    color: @mostik_on_primary;
-    border-color: @mostik_primary;
+.easytor .bridge-row:hover { background-color: alpha(@easytor_on_surface, 0.08); }
+.easytor .bridge-row checkbutton { min-width: 40px; min-height: 40px; }
+.easytor checkbutton check:checked {
+    background: @easytor_primary;
+    color: @easytor_on_primary;
+    border-color: @easytor_primary;
 }
-.mostik-gui button.tonal { background-color: #4a4458; color: #e8def8; }
-.mostik-gui button.tonal:hover { background-color: mix(#4a4458, #e8def8, 0.08); }
-.mostik-gui button.tonal:disabled {
-    color: alpha(@mostik_on_surface, 0.38);
-    background-color: alpha(@mostik_on_surface, 0.12);
+.easytor button.tonal { background-color: #4a4458; color: #e8def8; }
+.easytor button.tonal:hover { background-color: mix(#4a4458, #e8def8, 0.08); }
+.easytor button.tonal:disabled {
+    color: alpha(@easytor_on_surface, 0.38);
+    background-color: alpha(@easytor_on_surface, 0.12);
 }
-.mostik-gui dropdown button:disabled, .mostik-gui entry:disabled, .mostik-gui spinbutton:disabled {
-    color: alpha(@mostik_on_surface, 0.38);
-    border-color: alpha(@mostik_on_surface, 0.12);
+.easytor dropdown button:disabled, .easytor entry:disabled, .easytor spinbutton:disabled {
+    color: alpha(@easytor_on_surface, 0.38);
+    border-color: alpha(@easytor_on_surface, 0.12);
 }
-.mostik-gui dropdown:focus-visible, .mostik-gui checkbutton:focus-visible, .mostik-gui spinbutton:focus-visible, .mostik-gui entry:focus-visible {
-    outline: 2px solid @mostik_primary;
+.easytor dropdown:focus-visible, .easytor checkbutton:focus-visible, .easytor spinbutton:focus-visible, .easytor entry:focus-visible {
+    outline: 2px solid @easytor_primary;
     outline-offset: 2px;
 }
-.mostik-gui .headline { font-size: 28px; font-weight: 400; }
-.mostik-gui .connection {
-    background-color: @mostik_surface_container;
+.easytor .headline { font-size: 28px; font-weight: 400; }
+.easytor .connection {
+    background-color: @easytor_surface_container;
     border-radius: 24px;
     padding: 16px;
 }
-.mostik-gui .state { font-size: 22px; }
-.mostik-gui .endpoint { color: @mostik_on_surface_variant; font-family: monospace; }
-.mostik-gui .section { font-size: 16px; font-weight: 500; }
-.mostik-gui button {
+.easytor .state { font-size: 22px; }
+.easytor .endpoint { color: @easytor_on_surface_variant; font-family: monospace; }
+.easytor .section { font-size: 16px; font-weight: 500; }
+.easytor button {
     background-image: none;
     box-shadow: none;
     text-shadow: none;
@@ -69,99 +69,99 @@ window.mostik-gui {
     border-radius: 100px;
     min-height: 40px;
     padding: 0 15px;
-    color: @mostik_primary;
+    color: @easytor_primary;
     background-color: transparent;
     font-weight: 500;
 }
-.mostik-gui button.connection-toggle { min-width: 140px; }
-.mostik-gui button.filled { background-color: @mostik_primary; color: @mostik_on_primary; }
-.mostik-gui button.outlined { border-color: @mostik_outline; }
-.mostik-gui button:hover { background-color: alpha(@mostik_primary, 0.08); }
-.mostik-gui button:active { background-color: alpha(@mostik_primary, 0.12); }
-.mostik-gui button.filled:hover { background-color: mix(@mostik_primary, @mostik_on_primary, 0.08); }
-.mostik-gui button.filled:active { background-color: mix(@mostik_primary, @mostik_on_primary, 0.12); }
-.mostik-gui button:focus-visible { outline: 2px solid @mostik_primary; outline-offset: 3px; }
-.mostik-gui button:disabled { color: alpha(@mostik_on_surface, 0.38); }
-.mostik-gui button.outlined:disabled { border-color: alpha(@mostik_on_surface, 0.12); }
-.mostik-gui button.filled:disabled { background-color: alpha(@mostik_on_surface, 0.12); }
-.mostik-gui progressbar trough {
+.easytor button.connection-toggle { min-width: 140px; }
+.easytor button.filled { background-color: @easytor_primary; color: @easytor_on_primary; }
+.easytor button.outlined { border-color: @easytor_outline; }
+.easytor button:hover { background-color: alpha(@easytor_primary, 0.08); }
+.easytor button:active { background-color: alpha(@easytor_primary, 0.12); }
+.easytor button.filled:hover { background-color: mix(@easytor_primary, @easytor_on_primary, 0.08); }
+.easytor button.filled:active { background-color: mix(@easytor_primary, @easytor_on_primary, 0.12); }
+.easytor button:focus-visible { outline: 2px solid @easytor_primary; outline-offset: 3px; }
+.easytor button:disabled { color: alpha(@easytor_on_surface, 0.38); }
+.easytor button.outlined:disabled { border-color: alpha(@easytor_on_surface, 0.12); }
+.easytor button.filled:disabled { background-color: alpha(@easytor_on_surface, 0.12); }
+.easytor progressbar trough {
     min-height: 4px;
-    background-color: @mostik_surface_high;
+    background-color: @easytor_surface_high;
     border-radius: 100px;
     border: none;
 }
-.mostik-gui progressbar progress {
+.easytor progressbar progress {
     min-width: 2px;
     min-height: 4px;
-    background-color: @mostik_primary;
+    background-color: @easytor_primary;
     border-radius: 100px;
     border: none;
 }
-.mostik-gui .muted { color: @mostik_on_surface_variant; font-size: 13px; }
-.mostik-gui .error { color: #ffb4ab; }
-.mostik-gui .text-panel {
-    border: 1px solid @mostik_outline;
+.easytor .muted { color: @easytor_on_surface_variant; font-size: 13px; }
+.easytor .error { color: #ffb4ab; }
+.easytor .text-panel {
+    border: 1px solid @easytor_outline;
     border-radius: 12px;
-    background-color: @mostik_surface_container;
+    background-color: @easytor_surface_container;
 }
-.mostik-gui .text-panel textview, .mostik-gui .text-panel text {
-    background-color: @mostik_surface_container;
-    color: @mostik_on_surface;
+.easytor .text-panel textview, .easytor .text-panel text {
+    background-color: @easytor_surface_container;
+    color: @easytor_on_surface;
 }
-.mostik-gui .text-panel:focus-within { outline: 2px solid @mostik_primary; }
-.mostik-gui .bridge-list {
-    background-color: @mostik_surface_container;
+.easytor .text-panel:focus-within { outline: 2px solid @easytor_primary; }
+.easytor .bridge-list {
+    background-color: @easytor_surface_container;
     border-radius: 16px;
     padding: 0;
 }
-.mostik-gui .bridge-rows { color: @mostik_on_surface; }
-.mostik-gui .bridge-status {
-    color: @mostik_on_surface_variant;
+.easytor .bridge-rows { color: @easytor_on_surface; }
+.easytor .bridge-status {
+    color: @easytor_on_surface_variant;
     font-size: 13px;
 }
-.mostik-gui dropdown button, .mostik-gui entry, .mostik-gui spinbutton {
-    background: @mostik_surface_high;
-    border: 1px solid @mostik_outline;
+.easytor dropdown button, .easytor entry, .easytor spinbutton {
+    background: @easytor_surface_high;
+    border: 1px solid @easytor_outline;
     border-radius: 12px;
-    color: @mostik_on_surface;
+    color: @easytor_on_surface;
 }
-.mostik-gui spinbutton button { min-height: 32px; }
-.mostik-gui .bridge-remove { min-height: 44px; min-width: 44px; padding: 0; }
-.mostik-gui menubutton.import-trigger,
-.mostik-gui menubutton.import-trigger > button {
+.easytor spinbutton button { min-height: 32px; }
+.easytor .bridge-remove { min-height: 44px; min-width: 44px; padding: 0; }
+.easytor menubutton.import-trigger,
+.easytor menubutton.import-trigger > button {
     background: transparent;
-    color: @mostik_primary;
+    color: @easytor_primary;
     border-radius: 100px;
 }
-.mostik-gui menubutton.import-trigger > button:hover,
-.mostik-gui menubutton.import-trigger > button:checked {
-    background: alpha(@mostik_primary, 0.12);
+.easytor menubutton.import-trigger > button:hover,
+.easytor menubutton.import-trigger > button:checked {
+    background: alpha(@easytor_primary, 0.12);
 }
-.mostik-gui .import-trigger label,
-.mostik-gui .import-trigger image { color: @mostik_primary; }
+.easytor .import-trigger label,
+.easytor .import-trigger image { color: @easytor_primary; }
 
 
-.mostik-gui switch {
+.easytor switch {
     min-width: 48px;
     min-height: 28px;
-    background: @mostik_surface_high;
-    border: 2px solid @mostik_outline;
+    background: @easytor_surface_high;
+    border: 2px solid @easytor_outline;
     border-radius: 100px;
     box-shadow: none;
 }
-.mostik-gui switch slider {
+.easytor switch slider {
     min-width: 16px;
     min-height: 16px;
     margin: 4px;
     border-radius: 100px;
     border: none;
-    background: @mostik_outline;
+    background: @easytor_outline;
     box-shadow: none;
 }
-.mostik-gui switch:checked {
-    background: @mostik_primary;
-    border-color: @mostik_primary;
-    color: @mostik_on_primary;
+.easytor switch:checked {
+    background: @easytor_primary;
+    border-color: @easytor_primary;
+    color: @easytor_on_primary;
 }
-.mostik-gui switch:checked slider { background: @mostik_on_primary; }
-.mostik-gui switch:focus-visible { outline: 2px solid @mostik_primary; outline-offset: 3px; }
+.easytor switch:checked slider { background: @easytor_on_primary; }
+.easytor switch:focus-visible { outline: 2px solid @easytor_primary; outline-offset: 3px; }
